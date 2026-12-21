@@ -1,0 +1,25 @@
+# Build artifacts & compiled Swift binaries
+/bin/
+/flash3b_engine_*
+/flash3b_lut_engine*
+/flash3b_lut_bench*
+/flash3b_lut_shuffle_bench
+
+# Model checkpoints & exported binaries
+*.pt
+*.pth
+*.f3b
+*.f3bl
+*.safetensors
+*.bin
+
+# Python & caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# macOS & editor
+.DS_Store
+*.swp
+.vscode/
