@@ -1,19 +1,44 @@
 # TileLUT
 
-Two standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines and matching PyTorch PTQ/distillation toolchains, built and profiled on an **Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)**.
+Two standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines and matching PyTorch PTQ/distillation toolchains, built and benchmarked end-to-end on an **Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)**.
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
-- **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass SRAM lookup-table engine using continuous FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 tied embeddings/LM head, loaded via page-aligned zero-copy `mmap`. Compresses **Qwen2.5-1.5B** to **584.5 MB** (`16.88` Stdlib / `21.97` WT2 PPL, **61.7 tok/s** wall, `cos 0.999999` PyTorch parity) and benchmarks dense **32B (`7.82 GB`)** and **70B (`8.59 GB`)** blocks natively inside 16 GB RAM.
+- **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
 
 > **Naming note:** Originally prototyped under the working name `flash3b`; source filenames, sub-engine labels (`Flash3b-Tile` / `Flash3b-LUT`), and `.f3b`/`.f3bl` binary headers retain that prefix for compatibility.
 
-> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, and `Qwen2.5-1.5B` parity, perplexity, and decode numbers are measured end-to-end.
+> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, `Qwen2.5-1.5B`, `Qwen2.5-3B`, and `Qwen2.5-7B` parity, perplexity, accuracy, and decode numbers are measured end-to-end.
 
 ---
 
-## Headline Results (Apple M4 MacBook Air, 16 GB)
+## Headline Results: `Flash3b-LUT v3` vs. Apple `MLX` (M4 Air, 16 GB)
 
-### End-to-End Trained / Compressed Models
+All models below were evaluated on the exact same Python `Stdlib` and `WikiText-2` raw validation splits (`20 x 192` tokens) and identical zero-shot multiple-choice splits (**ARC-Easy** `n=200`, **ARC-Challenge** `n=200`, **MMLU** 57-subject `n=250`, **BoolQ** `n=200`). `TileLUT` decode speeds are measured on **`flash3b_lut_engine_v3`** (`wall / GPU`).
+
+| Model & Engine | File / Disk | Stdlib PPL | WT2 PPL | ARC-E | ARC-C | MMLU | BoolQ | Avg Acc | M4 Air Decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Qwen2.5-1.5B** `MLX FP16` | `2,955 MB` | `8.97` | `12.24` | `74.5%` | `42.5%` | `60.8%` | `72.0%` | `62.5%` | `32.3 tok/s` |
+| **Qwen2.5-1.5B** `MLX Q4 (g64)` | `839 MB` | `10.40` | `14.55` | `71.0%` | `39.0%` | `54.0%` | `73.0%` | `59.2%` | `106.8 tok/s` |
+| **Qwen2.5-1.5B** `MLX Q2 (g32)` | `563 MB` | `5,873.99` | `4,878.61` | `32.0%` | `22.5%` | `25.2%` | `42.5%` | `30.6%` | `148.9 tok/s` |
+| **Qwen2.5-1.5B** **`TileLUT v3.4`** (`2.02 b/w`) | **`584.5 MB`** | **`14.52`** | **`21.55`** | **`57.0%`** | **`33.0%`** | **`28.4%`** | **`64.0%`** | **`45.6%`** | **`79.0 / 81.7 tok/s`** |
+| **Qwen2.5-3B** `MLX FP16` | `5,897 MB` | `8.00` | `10.57` | `76.5%` | `43.0%` | `62.4%` | `75.0%` | `64.2%` | `16.3 tok/s` |
+| **Qwen2.5-3B** `MLX Q4 (g64)` | `1,667 MB` | `9.34` | `11.65` | `79.0%` | `43.0%` | `61.6%` | `64.0%` | `61.9%` | `55.6 tok/s` |
+| **Qwen2.5-3B** `MLX Q2 (g32)` | `1,115 MB` | `294,501.54` | `74,142.81` | `26.0%` | `29.0%` | `25.2%` | `38.0%` | `29.6%` | `79.7 tok/s` |
+| **Qwen2.5-3B** **`TileLUT v3.3`** (`2.02 b/w`) | **`1,037.0 MB`** | **`12.53`** | **`20.19`** | **`63.5%`** | **`34.5%`** | **`29.6%`** | **`65.5%`** | **`48.3%`** | **`48.0 / 49.0 tok/s`** |
+| **Qwen2.5-7B** **`TileLUT v3.2`** (`2.01 b/w`, Pure S1) | **`2,804.7 MB`** | **`13.15`** | **`20.22`** | **`70.0%`** | **`42.5%`** | **`49.2%`** | **`77.5%`** | **`59.8%`** | **`23.9 / 24.1 tok/s`** |
+
+### Key Takeaways from the `1.5B -> 3B -> 7B` Scaling Sweep
+
+- **2-bit vector quantization vs. scalar 2-bit (`MLX Q2`):** On Qwen2.5's outlier-heavy activations, scalar `MLX Q2 (g32)` collapses to random guessing (`30.6%` on `1.5B`, `29.6%` on `3B`, `294K` Stdlib PPL). `TileLUT` beats same-size `MLX Q2 (g32)` by **+15.0 pts (`1.5B`)** and **+18.7 pts (`3B`)** while using **78 MB less disk** on `3B` (`1,037 MB` vs. `1,115 MB`).
+- **MMLU inflection point at `7B` (zero backprop):** Pure zero-backprop Stage-1 Reverse-Cholesky LDLQ (`flash3b_lut_v3_stream7b.py`, streamed layer-by-layer from a `15.23 GB` FP16 checkpoint inside `16 GB` RAM in `42.8 min`) jumps **+19.6 pts on MMLU (`29.6% -> 49.2%`)**, hits **`77.5%` on BoolQ**, and reaches **`59.8%` avg accuracy** — beating `1.5B MLX Q4` (`59.2%`) in less RAM than `1.5B FP16` (`2.80 GB` vs. `2.96 GB`) with **zero Stage-2 KL polish**.
+- **Stage-1 Pure LDLQ progression (0 gradient steps):** `1.5B`: `20.16 / 35.54` -> `3B`: `16.31 / 27.35` -> `7B`: `13.15 / 20.22` (Stdlib / WT2 PPL).
+- **Exact Metal parity:** `1.5B` (`cos 0.999999`, `5/5` Top-5, `641 ms` load), `3B` (`cos 0.999999`, `5/5` Top-5, `863 ms` load), and `7B` (`cos 1.000000`, `5/5` Top-5, `255 ms` load).
+
+---
+
+## `Flash3b-Tile` (`0.141 b/w`) & Block-Scale Benchmarks (Apple M4 Air)
+
+### End-to-End `Flash3b-Tile` Models
 
 | Track | Model | Linear Bits | Weight / File Size | Quality (Stdlib / Eval) | PyTorch Parity (`cos`, Top-5) | Wall (`tok/s`) | GPU (`tok/s`) |
 |---|---|---:|---|---|---|---:|---:|
@@ -22,9 +47,6 @@ Two standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engine
 | **Tile (`F3B1`)** | GPT-2 `Sp-12.5%` (`12L`, `448.3M` eff.) | `0.141 b/w` | `7.88 MB` seeds (`FP16` head) | *(bench)* | — | `292.2` | `329.1` |
 | **Tile (`F3B2`)** | SmolLM2-135M `Sp-25%` (`30L`, `337.1M` eff.) | `0.141 b/w` | `5.93 MB` seeds / `79.8 MB` `.f3b` | `91.79` Stdlib / `284.57` FW-Edu | `0.999996` (`5/5`) | `174.7` | `188.8` |
 | **Tile (`F3B2`)** | SmolLM2-135M `Sp-25%` (`--int4_lm_head`) | `0.141 b/w` | `5.93 MB` seeds + INT4 head | *(same ckpt)* | `0.989493` (`5/5`, Top-1 PASS) | **`187.9`** | **`204.8`** |
-| **LUT (`F3BL`)** | **Qwen2.5-1.5B** (`28L`, `1.31B` linear) | **`2.02 b/w`** | **`331.5 MB` lin / `584.5 MB` `.f3bl`** | **`16.88` Stdlib / `21.97` WT2** | **`0.999999` (`5/5`)** | **`61.7`** | **`63.3`** |
-
-*Teacher baselines: `SmolLM2-135M` FP32 = `12.07` Stdlib / `20.82` FineWeb-Edu (`11.50` / `20.86` on WT2 split); `Qwen2.5-1.5B` FP16 = `8.97` Stdlib / `12.25` WT2 (Group-32 INT8 tied embeddings add only `+0.00` / `+0.01` PPL).*
 
 ### Single-Block Scale Benchmarks (Projected Full-Model Speed)
 
@@ -36,18 +58,18 @@ Two standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engine
 
 ---
 
-## Key Hardware Finding: Apple M4 SRAM Gather Roof
+## Key Hardware Finding: Apple M4 Hybrid L1/L2 + 4 KB SRAM Dispatch
 
-Sweeping five distinct Metal kernel designs (`v1`-`v5`) exposed a consistent empirical ceiling on the M4's 10 GPU cores:
+Profiling `flash3b_lut_engine_v2` against five microbenchmark topologies (`v1`-`v5`) and real `Qwen2.5-3B` layer shapes exposed both the M4's random-gather ceiling and a **`+26%` to `+38%`** end-to-end speedup shipped in **`flash3b_lut_engine_v3`**:
 
-- **Sequential coalesced DRAM peak:** `89.4-111.5 GB/s` (`dense_q4_matvec` and `char4` Group-32 INT8 `lm_head`).
-- **Random threadgroup SRAM / `simd_shuffle` gather peak:** **`~58-71 billion` random lookups/sec**, regardless of kernel topology:
-  - `v1`/`v2` two-pass `2x256` SRAM LUT (`1` `half` lookup/byte) -> **`47.4-57.9 GB/s`**
-  - `v4` `4x16` register `simd_shuffle` (`2` shuffles/byte, `0 B` SRAM) -> **`57.5-70.4 B` shuffles/s** (`28.7-34.5 GB/s`)
-  - `v5` direct codebook-in-SRAM (`2` or `4` `half4` loads/byte, 1 barrier) -> **`61.6-71.2 B` loads/s** (`17.9-30.9 GB/s`)
-  - `v3` direct L1/L2 row-major (`128 KB`/SIMDgroup working set) -> `8.6-12.4 GB/s` (L1 thrashing)
+- **Sequential coalesced DRAM peak:** `106.4-109.3 GB/s` (`char4` Group-32 INT8 `lm_head`).
+- **Random SRAM / `simd_shuffle` gather roof:** `~58-71 billion` random lookups/sec (`v1`/`v2` two-pass `2x256` SRAM LUT achieves `47.4-57.9 GB/s` on `32B`/`70B` blocks; `v4` `simd_shuffle` and `v5` direct-CB sit at `17.9-34.5 GB/s`).
+- **`v2 -> v3` Hybrid Engine speedup (zero `.f3bl` changes):** `v2` starved M4's 10 GPU cores at `22-30` threadgroups with `8 KB` SRAM staging barriers. Switching small-LUT projections (`QKV`, `O`, `Gate+Up`) to **zero-barrier direct L1/L2 reads with 128-TG Split-K** and `down_proj` (large `1.4-2.4 MB` LUT) to **4 KB SRAM `TILE_C=4` + 128-TG Split-K** boosted end-to-end throughput across every scale:
+  - **Qwen2.5-1.5B:** `60.4 -> 79.0 tok/s` wall (`81.7` GPU, `100.9 tok/s` blocks-only, `33.5 GB/s` LUT BW)
+  - **Qwen2.5-3B:** `38.2 -> 48.0 tok/s` wall (`49.0` GPU, `57.6 tok/s` blocks-only, `40.3 GB/s` LUT BW)
+  - **Qwen2.5-7B:** `23.9 tok/s` wall (`24.1` GPU, `27.7 tok/s` blocks-only, `45.4 GB/s` LUT BW)
 
-Because Pass 1 collapses 8-16 weights down to **one scalar `half` lookup per byte of indices**, two-pass `2x256` SRAM LUT (`v1`/`v2`) is the fastest topology among all five variants on Apple M4. Full tables and ablation logs live in [BENCHMARKS.md](BENCHMARKS.md).
+Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.md).
 
 ---
 
@@ -63,9 +85,9 @@ tile-lut/
 │   ├── engines/                # flash3b_engine_v2.swift, flash3b_engine_v3.swift (+ 1T bench)
 │   └── training/               # flash3b_distill_v3.py, export_f3b_v2.py, PTQ ablations
 └── lut/
-    ├── engines/                # flash3b_lut_engine.swift, flash3b_lut_engine_v2.swift
+    ├── engines/                # flash3b_lut_engine.swift, v2.swift, v3.swift (hybrid L1/L2+SRAM)
     ├── bench/                  # v1-v5 SRAM / L1 / simd_shuffle / direct-CB microbenchmarks
-    └── training/               # flash3b_lut_ptq.py, flash3b_lut_v2_ptq.py, polish & export_f3bl.py
+    └── training/               # v3 Cholesky-U LDLQ, Mult-STE KL polish, 7B safetensors streamer & export_f3bl.py
 ```
 
 ---
@@ -78,30 +100,34 @@ tile-lut/
 ./build.sh
 ```
 
-### 2. Run `Flash3b-Tile` (`0.141 b/w`)
+### 2. Run `Flash3b-LUT v3` (`2.01-2.02 b/w`, Zero-Multiply)
 
 ```bash
 python3 -m pip install -r requirements.txt
 
-# Distill SmolLM2-135M (30L, Sp-25%) -> export F3B2 -> benchmark on Metal v3
+# Qwen2.5-3B: Stage-1 In-Place Cholesky-U LDLQ -> Stage-2 Mult-STE KL Polish -> .f3bl -> Metal v3
+python3 lut/training/flash3b_lut_v3_ldlq.py \
+  --teacher Qwen/Qwen2.5-3B --cal_per_src 16 --save_ckpt qwen3b_s1.pt
+python3 lut/training/flash3b_lut_v3_polish.py \
+  --teacher Qwen/Qwen2.5-3B --resume_ckpt qwen3b_s1.pt --save_ckpt qwen3b_v33.pt \
+  --steps 125 --bs 1 --accum 4
+python3 lut/training/export_f3bl.py --ckpt qwen3b_v33.pt --out qwen3b_v33.f3bl
+./bin/flash3b_lut_engine_v3 qwen3b_v33.f3bl --bench_tokens 128
+
+# Qwen2.5-7B on 16 GB RAM: Disk-Streamed BF16+SDPA Reverse-Cholesky LDLQ (resumable per layer)
+python3 lut/training/flash3b_lut_v3_stream7b.py --save_ckpt qwen7b_s1.pt
+python3 lut/training/export_f3bl.py --ckpt qwen7b_s1.pt --out qwen7b_v32.f3bl
+./bin/flash3b_lut_engine_v3 qwen7b_v32.f3bl --bench_tokens 128
+```
+
+### 3. Run `Flash3b-Tile` (`0.141 b/w`)
+
+```bash
 python3 tile/training/flash3b_distill_v3.py \
   --teacher HuggingFaceTB/SmolLM2-135M --mode sparse25 --sparse_mult 4 --steps 1200 \
   --save_ckpt smollm2_sp25.pt
 python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25.f3b
 ./bin/flash3b_engine_v3 smollm2_sp25.f3b --int4_lm_head --bench_tokens 128
-```
-
-### 3. Run `Flash3b-LUT` (`2.02 b/w`, Zero-Multiply)
-
-```bash
-# Exact 8x8 Hessian K-Means + Beam-8 + Guarded Block Adam + KL polish on Qwen2.5-1.5B
-python3 lut/training/flash3b_lut_v2_ptq.py \
-  --teacher Qwen/Qwen2.5-1.5B --v_dim 8 --n_cb 2 --block_steps 25 --polish_steps 150 \
-  --save_ckpt qwen15b_lut2b.pt
-
-# Export 16 KB-aligned zero-copy mmap .f3bl and run fused Metal v2
-python3 lut/training/export_f3bl.py --ckpt qwen15b_lut2b.pt --out qwen15b_lut2b.f3bl
-./bin/flash3b_lut_engine_v2 qwen15b_lut2b.f3bl --bench_tokens 128
 ```
 
 ### 4. Reproduce the M4 LUT Kernel Sweep (`v1`-`v5`)
@@ -118,9 +144,8 @@ python3 lut/training/export_f3bl.py --ckpt qwen15b_lut2b.pt --out qwen15b_lut2b.
 
 ## Known Limitations
 
-- **Greedy vocab matching in Swift CLIs:** Prompts passed via `--prompt` use longest-prefix matching against the embedded vocabulary rather than a full BPE merge table.
-- **Token-by-token prompt prefill:** No batched `T > 1` prefill kernels yet; context length is capped at `1024`/`2048` in the prototype runtime headers.
-- **Sub-1-bit quality gap on small models:** `0.141 b/w` excels at extreme memory/speed scaling, while competitive accuracy per GB on pretrained weights currently requires `1.0-2.0 b/w` (`Flash3b-LUT`) plus larger models (`7B-32B`) and longer Stage-2 KL polish.
+- **Small-model MMLU retention at 2 bits:** At `1.5B` and `3B`, `2.02 b/w` retains strong ARC-Easy/BoolQ performance and beats `MLX Q2` by `+15-19 pts`, but still lags `4-bit` (`MLX Q4`) on factual MMLU (`28.4-29.6%` vs. `54.0-61.6%`). Scaling to `7B` largely closes this gap (`49.2%` MMLU / `59.8%` avg even before Stage-2 KL polish).
+- **Greedy vocab matching & single-token prefill in Swift CLIs:** Prompts passed via `--prompt` use longest-prefix matching against the embedded vocabulary rather than a full BPE merge table, and prompt prefill runs token-by-token (`T=1`) with a prototype context cap of `1024`/`2048`.
 - **Block-projected large-model numbers:** `32B`, `70B`, and `1T` speeds measure isolated blocks rather than end-to-end trained checkpoints.
 
 ## License

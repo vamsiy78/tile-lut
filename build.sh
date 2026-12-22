@@ -28,3 +28,4 @@ build_dir "lut/bench"
 
 echo "Done. Binaries written to $OUT/"
 ls -lh "$OUT"
+swiftc -O lut/engines/flash3b_lut_engine_v3.swift -framework Metal -framework Foundation -o bin/flash3b_lut_engine_v3
