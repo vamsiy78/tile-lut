@@ -112,3 +112,87 @@ Per-stage GPU breakdown @ KV=64 (`--int4_lm_head`): Embed+Norms `0.094 ms (3.8%)
 | **Q4 Ref** | Dense Group-32 INT4 (`4.5 b/w`) | — | `3.07 ms` (`89.4 GB/s`, `17.55 GB` OOM) | `4.93 ms` (`97.7 GB/s`, `38.50 GB` OOM) | Sequential DRAM ceiling |
 
 *\*Cold DVFS P-state during `1.5B` warmup in `v4`.*
+
+---
+
+## TileLUT v3: 1.5B / 3B / 7B vs. Apple MLX & Metal Engine v3
+
+All measurements below were run on an **Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)**.
+
+- **Perplexity splits:** Identical `20 x 192`-token validation batches from Python 3.11 `stdlib` and `Salesforce/wikitext` (`wikitext-2-raw-v1`).
+- **Downstream zero-shot accuracy:** Identical shuffled (`seed=42`) multiple-choice splits matching `lm-evaluation-harness` scoring: **ARC-Easy** (`n=200`, byte-normalized `acc_norm`), **ARC-Challenge** (`n=200`, `acc_norm`), **MMLU** (`cais/mmlu` all 57 subjects, `n=250`, single-token `A/B/C/D`), and **BoolQ** (`google/boolq` validation, `n=200`, `yes/no`).
+- **Decode speed:** `128`-token unbatched autoregressive decode (`T=1`). `TileLUT` runs via `bin/flash3b_lut_engine_v3` on page-aligned `mmap` `.f3bl` files; `MLX` baselines run via `mlx_lm`.
+
+### 1. Head-to-Head Quality & Speed (`Qwen2.5-1.5B`, `3B`, `7B`)
+
+| Model & Format | Disk / File | Peak RAM | Stdlib PPL | WT2 PPL | ARC-E | ARC-C | MMLU | BoolQ | Avg Acc | M4 Air Decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1.5B** `MLX FP16` | `2,955.4 MB` | `2,957.7 MB` | `8.97` | `12.24` | `74.5%` | `42.5%` | `60.8%` | `72.0%` | `62.5%` | `32.3 tok/s` |
+| **1.5B** `MLX Q4 (g64)` | `839.3 MB` | `845.4 MB` | `10.40` | `14.55` | `71.0%` | `39.0%` | `54.0%` | `73.0%` | `59.2%` | `106.8 tok/s` |
+| **1.5B** `MLX Q2 (g64)` | `471.3 MB` | `477.3 MB` | `84,462.30` | `36,564.47` | — | — | — | — | — | `157.5 tok/s` |
+| **1.5B** `MLX Q2 (g32)` | `563.3 MB` | `568.7 MB` | `5,873.99` | `4,878.61` | `32.0%` | `22.5%` | `25.2%` | `42.5%` | `30.6%` | `148.9 tok/s` |
+| **1.5B** **`TileLUT v3.4`** (`2.02 b/w`) | **`584.5 MB`** | **`~610 MB`** | **`14.52`** | **`21.55`** | **`57.0%`** | **`33.0%`** | **`28.4%`** | **`64.0%`** | **`45.6%`** | **`79.0 / 81.7 tok/s`** |
+| **3B** `MLX FP16` | `5,896.9 MB` | `5,899.4 MB` | `8.00` | `10.57` | `76.5%` | `43.0%` | `62.4%` | `75.0%` | `64.2%` | `16.3 tok/s` |
+| **3B** `MLX Q4 (g64)` | `1,666.8 MB` | `1,673.0 MB` | `9.34` | `11.65` | `79.0%` | `43.0%` | `61.6%` | `64.0%` | `61.9%` | `55.6 tok/s` |
+| **3B** `MLX Q2 (g64)` | `931.1 MB` | `936.9 MB` | `1,449,350.66` | `503,083.45` | — | — | — | — | — | `84.4 tok/s` |
+| **3B** `MLX Q2 (g32)` | `1,115.1 MB` | `1,120.9 MB` | `294,501.54` | `74,142.81` | `26.0%` | `29.0%` | `25.2%` | `38.0%` | `29.6%` | `79.7 tok/s` |
+| **3B** **`TileLUT v3.3`** (`2.02 b/w`) | **`1,037.0 MB`** | **`~1,060 MB`** | **`12.53`** | **`20.19`** | **`63.5%`** | **`34.5%`** | **`29.6%`** | **`65.5%`** | **`48.3%`** | **`48.0 / 49.0 tok/s`** |
+| **7B** **`TileLUT v3.2`** (`2.01 b/w`, Pure S1) | **`2,804.7 MB`** | **`~2.85 GB`** | **`13.15`** | **`20.22`** | **`70.0%`** | **`42.5%`** | **`49.2%`** | **`77.5%`** | **`59.8%`** | **`23.9 / 24.1 tok/s`** |
+
+*Note: `Qwen2.5-3B` MLX TTFTs were `164.8 ms` (FP16), `63.2 ms` (Q4 g64), `52.4 ms` (Q2 g64), and `54.7 ms` (Q2 g32). `TileLUT` speeds are reported as `Wall / GPU`.*
+
+---
+
+### 2. Stage-1 Pure Cholesky-U LDLQ & Stage-2 Mult-STE KL Polish Curves
+
+#### Stage-1 Pure Zero-Backprop Scaling (`8,192` calibration tokens, `V=8`, `2x256` FP16 codebooks)
+
+| Model | FP16 Size | `.f3bl` Size | Runtime (M4 Air) | FP16 (Stdlib / WT2) | Pure Stage-1 LDLQ (Stdlib / WT2) | Final-Layer Error |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen2.5-1.5B`** (`28L`) | `3.09 GB` | `584.5 MB` | — | `8.97 / 12.24` | `20.16 / 35.54` | `18.24%` RelMSE (`L27`) |
+| **`Qwen2.5-3B`** (`36L`) | `6.17 GB` | `1,037.0 MB` | `22.6 min` | `8.00 / 10.62` | `16.31 / 27.35` | `8.94%` RelMSE (`L35`) |
+| **`Qwen2.5-7B`** (`28L`, disk-streamed) | `15.23 GB` | `2,804.7 MB` | `42.8 min` (`~6.5 GB` peak RAM) | — | **`13.15 / 20.22`** | `0.59%` (`L26`) / `3.20%` (`L27`) DeltaRelMSE |
+
+#### `Qwen2.5-3B` Stage-2 Multiplicative-Scale STE KL Polish (`uint8` codes, `bs=1`, `accum=4`, `1,024 tok/step`)
+
+| Step | Tokens Seen | Stdlib PPL | WT2 PPL | Elapsed (M4 Air) |
+|---:|---:|---:|---:|---:|
+| `0` (Stage-1 LDLQ) | `0` | `16.31` | `27.35` | `0.0s` |
+| `25` | `25.6K` | `13.59` | `22.65` | `1,262.9s` |
+| `50` | `51.2K` | `13.01` | `21.15` | `2,728.0s` |
+| `75` | `76.8K` | `12.80` | `20.51` | `4,072.6s` |
+| `100` | `102.4K` | `12.57` | `20.27` | `5,506.2s` |
+| `125` (`v3.3` best) | `128.0K` | **`12.53`** | **`20.19`** | `6,846.6s` |
+
+---
+
+### 3. Metal Kernel Ablation on Real `Qwen2.5-3B` Shapes (`v2 -> v3`)
+
+Isolated GPU kernel sweep on Apple M4 (`25`-iteration mean after `5` warmups; every variant verified `maxErr = 0.00e+00` against `v2`):
+
+| Shape & Size | Kernel Variant | `split_k` | TGs | GPU Time | Effective BW | Speedup vs. `v2` |
+|---|---|---:|---:|---:|---:|---:|
+| **`3B o_proj`** (`2048x2048`, `1.05 MB` codes, `0.26 MB` LUT, Pass 1 `0.024 ms`) | `v2_tg_t8_r2_f32` (`8 KB` SRAM baseline) | `3` | `24` | `0.071 ms` | `14.7 GB/s` | `1.00x` |
+| | `tg_t4_r1_h16` (`4 KB` SRAM) | `4` | `64` | `0.054 ms` | `19.3 GB/s` | `1.31x` |
+| | `l1_r1_ilp4_h16` (direct L1/L2) | `4` | `64` | `0.046 ms` | `22.9 GB/s` | `1.54x` |
+| | **`l1_r1_f32`** (direct L1/L2, zero barriers) | **`8`** | **`128`** | **`0.045 ms`** | **`23.4 GB/s`** | **`1.58x`** |
+| **`3B gate_proj`** (`11008x2048`, `5.64 MB` codes, `0.26 MB` LUT, Pass 1 `0.029 ms`) | `v2_tg_t8_r2_f32` (`8 KB` SRAM baseline) | `1` | `43` | `0.310 ms` | `18.2 GB/s` | `1.00x` |
+| | `tg_t4_r1_h16` (`4 KB` SRAM) | `8` | `688` | `0.315 ms` | `17.9 GB/s` | `0.98x` |
+| | `l1_r1_f32` (direct L1/L2) | `1` | `86` | `0.263 ms` | `21.4 GB/s` | `1.18x` |
+| | **`l1_r1_ilp4_h16`** (direct L1/L2, ILP=4) | **`4`** | **`344`** | **`0.240 ms`** | **`23.5 GB/s`** | **`1.29x`** |
+| **`3B down_proj`** (`2048x11008`, `5.64 MB` codes, `1.41 MB` LUT, Pass 1 `0.103 ms`) | `v2_tg_t8_r2_f32` (`8 KB` SRAM baseline) | `3` | `24` | `0.568 ms` | `9.9 GB/s` | `1.00x` |
+| | `l1_r1_ilp4_h16` (direct L1/L2) | `4` | `64` | `0.362 ms` | `15.6 GB/s` | `1.57x` |
+| | `l1_r1_f32` (direct L1/L2) | `8` | `128` | `0.343 ms` | `16.4 GB/s` | `1.66x` |
+| | **`tg_t4_r1_h16`** (`4 KB` SRAM `TILE_C=4`) | **`8`** | **`128`** | **`0.307 ms`** | **`18.4 GB/s`** | **`1.85x`** |
+
+---
+
+### 4. End-to-End Metal Engine `v2` vs. `v3` Throughput & Parity (`128`-Token Decode)
+
+| Model (`.f3bl`) | Engine | Cold Load | Parity (`Cos` / `MeanErr` / `MaxErr` / Top-5) | Full Wall | Full GPU | Blocks GPU (Eff. LUT BW) | `INT8 lm_head` |
+|---|---|---:|---|---:|---:|---:|---:|
+| **Qwen2.5-1.5B** (`584.5 MB`, `331.5 MB` lin) | `v2` | — | `0.999999` / `5/5` | `60.4 tok/s` | `62.0 tok/s` | `72.9 tok/s` (`24.2 GB/s`) | `102.5 GB/s` |
+| **Qwen2.5-1.5B** (`584.5 MB`, `331.5 MB` lin) | **`v3`** | `641 ms` | `0.999999` / `0.00359` / `0.02294` / `5/5` | **`79.0 tok/s`** (`12.66 ms`) | **`81.7 tok/s`** (`12.24 ms`) | **`100.9 tok/s`** (`33.5 GB/s`) | `2.33 ms` (`106.4 GB/s`) |
+| **Qwen2.5-3B** (`1,037.0 MB`, `699.4 MB` lin) | `v2` | `354 ms` | `1.000000` / `0.00108` / `0.00703` / `5/5` | `38.2 tok/s` (`26.19 ms`) | `38.8 tok/s` (`25.74 ms`) | `44.6 tok/s` (`31.2 GB/s`) | `3.34 ms` (`98.9 GB/s`) |
+| **Qwen2.5-3B** (`1,037.0 MB`, `699.4 MB` lin) | **`v3`** | `863 ms` | `0.999999` / `0.00244` / `0.01486` / `5/5` | **`48.0 tok/s`** (`20.83 ms`) | **`49.0 tok/s`** (`20.39 ms`) | **`57.6 tok/s`** (`40.3 GB/s`) | `3.02 ms` (`109.3 GB/s`) |
+| **Qwen2.5-7B** (`2,804.7 MB`, `1,638.0 MB` lin) | **`v3`** | **`255 ms`** | **`1.000000`** / `0.00296` / `0.01523` / `5/5` | **`23.9 tok/s`** (`41.89 ms`) | **`24.1 tok/s`** (`41.50 ms`) | **`27.7 tok/s`** (`45.4 GB/s`) | `5.41 ms` (`107.0 GB/s`) |
