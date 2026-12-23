@@ -225,7 +225,19 @@ Expert calibration hits on `L00`: `min=3`, `med=498`, `max=1581`.
 | `v1` (initial engine) | `374 ms` (cold) | `0.999855` / `0.05301` / `0.28935` / `5/5` | `26.10` / `38.3` | `25.61` / `39.0` | `22.48` (`44.5`, `30.2 GB/s`) | `3.13` (`105.5 GB/s`) |
 | **`v2`** (Fused QKV + 16-TG Router + SIMD GQA + 96-TG Gate/Up) | **`174 ms`** (warm) | **`0.999856`** / `0.05288` / `0.28882` / `5/5` | **`21.98` / `45.5`** | **`21.50` / `46.5`** | **`18.38` (`54.4`, `37.0 GB/s`)** | **`3.11` (`106.2 GB/s`)** |
 
-*Note: `Top-1 PASS` on both versions. `v1 -> v2` delivers `+18.8%` end-to-end wall speedup with zero `.f3bm` changes. `v3` adds multi-turn ChatML `--chat`, configurable `--ctx` up to `16384` (`207 ms` load with `8,192`-token / `805 MB` KV), and Qwen3-Instruct-2507 sampling (`T=0.7`, `P=0.8`, `K=20`, `PP=1.0`), generating `256` live tokens at `42.2 tok/s` (`6.06s`).*
+*Note: `Top-1 PASS` on both versions. `v1 -> v2` delivers `+18.8%` end-to-end wall speedup with zero `.f3bm` changes. `v3` adds multi-turn ChatML `--chat`, configurable `--ctx` up to `16384` (`207 ms` load with `8,192`-token / `805 MB` KV), and Qwen3-Instruct-2507 sampling (`T=0.7`, `P=0.8`, `K=20`, `PP=1.0`), generating `256` live tokens at `42.2 tok/s` (`6.06s`). `v4` adds exact Hugging Face `tokenizer.json` byte-level BPE (`4/4` exact parity vs. `AutoTokenizer`) and an OpenAI-compatible HTTP/SSE server (`--serve`) with automatic KV prefix caching (`100%` Turn-1 cache reuse).*
+
+#### Batched AMX Prompt Prefill (`v5`, `12.5 KB` SRAM `BM=32, BN=32` + Zero-Atomic GPU Expert Bucketing)
+
+64-token parity vs. sequential `T=1` LUT: **Cosine `0.999984` | `MeanErr 0.03105` | `MaxErr 0.20372` | `Top-1 PASS` | `Top-5 5/5`**.
+
+| Prefill Chunk (`--prefill_chunk`) | `1,024`-Token TTFT | Throughput | Speedup vs. `T=1` |
+|---:|---:|---:|---:|
+| `1` *(sequential LUT)* | `26.64s` | `38.4 tok/s` | `1.00x` |
+| `64` | `9.85s` | `103.9 tok/s` | `2.70x` |
+| `128` | `6.90s` | `148.4 tok/s` | `3.86x` |
+| `256` | `5.43s` | `188.4 tok/s` | `4.90x` |
+| **`512`** *(default)* | **`4.85s`** | **`211.3 tok/s`** | **`5.50x`** |
 
 ### 4. Zero-Shot Metal Accuracy (`eval_30b_moe_metal.py --preset tight`, `2,742` Questions)
 

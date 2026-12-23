@@ -4,20 +4,32 @@ import Metal
 
 let metalSrc = #"""
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
-struct EmbP    { uint tok_id; uint d; uint pad0; uint pad1; };
-struct NormP   { uint d; float eps; uint pad0; uint pad1; };
-struct BuildP  { uint in_f; uint nc; uint pad0; uint pad1; };
-struct MvP     { uint out_f; uint nc4; uint split_k; uint pad; };
-struct QkvP    { uint q_out; uint kv_out; uint nc4; uint split_k; };
-struct RedP    { uint out_f; uint split_k; uint add_res; uint pad; };
-struct QkP     { uint n_heads; uint n_kv; uint hd; uint pos; float rope_theta; float eps; uint kv_layer_off; uint kv_max_seq; };
-struct AttnP   { uint n_heads; uint n_kv; uint hd; uint seq_len; uint kv_layer_off; uint kv_max_seq; float scale; uint pad; };
-struct RoutP   { uint n_exp; uint d; uint top_k; uint norm_topk; };
-struct MoeGUP  { uint inter; uint nc4; uint exp_stride_u2; uint pad; };
-struct MoeDnP  { uint out_f; uint nc4; uint exp_stride_u2; uint pad; };
-struct LmP     { uint vocab; uint d; uint pad0; uint pad1; };
+struct EmbP     { uint tok_id; uint d; uint pad0; uint pad1; };
+struct EmbBatP  { uint d; uint T; uint pad0; uint pad1; };
+struct NormP    { uint d; float eps; uint pad0; uint pad1; };
+struct BuildP   { uint in_f; uint nc; uint pad0; uint pad1; };
+struct MvP      { uint out_f; uint nc4; uint split_k; uint pad; };
+struct QkvP     { uint q_out; uint kv_out; uint nc4; uint split_k; };
+struct RedP     { uint out_f; uint split_k; uint add_res; uint pad; };
+struct QkP      { uint n_heads; uint n_kv; uint hd; uint pos; float rope_theta; float eps; uint kv_layer_off; uint kv_max_seq; };
+struct AttnP    { uint n_heads; uint n_kv; uint hd; uint seq_len; uint kv_layer_off; uint kv_max_seq; float scale; uint pad; };
+struct RoutP    { uint n_exp; uint d; uint top_k; uint norm_topk; };
+struct MoeGUP   { uint inter; uint nc4; uint exp_stride_u2; uint pad; };
+struct MoeDnP   { uint out_f; uint nc4; uint exp_stride_u2; uint pad; };
+struct LmP      { uint vocab; uint d; uint pad0; uint pad1; };
+
+// Batched Prefill Parameter Structs
+struct PrepXP   { uint in_f; uint T; uint pad0; uint pad1; };
+struct GemmP    { uint out_f; uint in_f; uint nc4; uint T; uint add_res; uint pad0; uint pad1; uint pad2; };
+struct BuckP    { uint T; uint top_k; uint n_exp; uint pad; };
+struct MoeBmP   { uint out_f; uint in_f; uint nc4; uint exp_stride_u2; uint T; uint top_k; uint mode; uint pad1; };
+
+// ============================================================================
+// T=1 Decode Kernels (Unchanged v4 — 45.5 tok/s)
+// ============================================================================
 
 kernel void embed_int8(
     device const char* emb_q  [[buffer(0)]],
@@ -445,20 +457,654 @@ kernel void lm_head_int8(
     float tot = simd_sum(acc);
     if (lane == 0) out[row] = tot;
 }
+
+// ============================================================================
+// Batched Prefill Kernels (T <= 64, 8 KB SRAM Codebook + Apple M4 AMX)
+// ============================================================================
+
+kernel void embed_int8_batched(
+    device const char* emb_q   [[buffer(0)]],
+    device const half* emb_sc  [[buffer(1)]],
+    device const uint* tok_ids [[buffer(2)]],
+    device float*      out     [[buffer(3)]],
+    constant EmbBatP& p        [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x, t = gid.y;
+    if (i >= p.d || t >= p.T) return;
+    uint64_t row = uint64_t(tok_ids[t]);
+    out[uint64_t(t) * p.d + i] = float(emb_q[row * p.d + i]) * float(emb_sc[row * (p.d >> 5) + (i >> 5)]);
+}
+
+kernel void rms_norm_batched(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float*       y [[buffer(2)]],
+    constant NormP& p     [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_sum[8];
+    uint t = tgid.y;
+    device const float* xt = x + uint64_t(t) * p.d;
+    device float*       yt = y + uint64_t(t) * p.d;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.d; i += 256) { float v = xt[i]; ss += v * v; }
+    ss = simd_sum(ss);
+    if (lane == 0) sg_sum[sg_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint s = 0; s < 8; ++s) tot += sg_sum[s];
+        sg_sum[0] = rsqrt(tot / float(p.d) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sg_sum[0];
+    for (uint i = tid; i < p.d; i += 256) yt[i] = xt[i] * inv * w[i];
+}
+
+// Overflow-proof per-token dynamic FP16 prescaler: x_half[t, i] = half(x[t, i] * ix[i] / sc[t])
+kernel void prep_x_fp16(
+    device const float* x   [[buffer(0)]],
+    device const half*  ix  [[buffer(1)]],
+    device half*        xh  [[buffer(2)]],
+    device float*       xsc [[buffer(3)]],
+    constant PrepXP& p      [[buffer(4)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_mx[8];
+    uint t = tgid;
+    device const float* xt = x + uint64_t(t) * p.in_f;
+    device half*        yh = xh + uint64_t(t) * p.in_f;
+    float mx = 0.0f;
+    for (uint i = tid; i < p.in_f; i += 256) {
+        mx = max(mx, abs(xt[i] * float(ix[i])));
+    }
+    mx = simd_max(mx);
+    if (lane == 0) sg_mx[sg_id] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float m = 0.0f;
+        for (uint s = 0; s < 8; ++s) m = max(m, sg_mx[s]);
+        float sc = (m > 4096.0f) ? (m / 4096.0f) : 1.0f;
+        sg_mx[0] = sc;
+        xsc[t] = sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_sc = 1.0f / sg_mx[0];
+    for (uint i = tid; i < p.in_f; i += 256) {
+        yh[i] = half(xt[i] * float(ix[i]) * inv_sc);
+    }
+}
+
+// Per-slot MoE down_proj prescaler using each slot's assigned expert's dn_ix
+kernel void prep_x_fp16_moe_down(
+    device const float* h_mid      [[buffer(0)]],
+    device const half*  dn_ix      [[buffer(1)]],
+    device const uint*  sorted_exp [[buffer(2)]],
+    device half*        xh         [[buffer(3)]],
+    device float*       xsc        [[buffer(4)]],
+    constant PrepXP& p             [[buffer(5)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_mx[8];
+    uint slot = tgid;
+    uint eid = sorted_exp[slot];
+    device const float* xt = h_mid + uint64_t(slot) * p.in_f;
+    device const half*  ix = dn_ix + uint64_t(eid) * p.in_f;
+    device half*        yh = xh + uint64_t(slot) * p.in_f;
+    float mx = 0.0f;
+    for (uint i = tid; i < p.in_f; i += 256) {
+        mx = max(mx, abs(xt[i] * float(ix[i])));
+    }
+    mx = simd_max(mx);
+    if (lane == 0) sg_mx[sg_id] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float m = 0.0f;
+        for (uint s = 0; s < 8; ++s) m = max(m, sg_mx[s]);
+        float sc = (m > 4096.0f) ? (m / 4096.0f) : 1.0f;
+        sg_mx[0] = sc;
+        xsc[slot] = sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_sc = 1.0f / sg_mx[0];
+    for (uint i = tid; i < p.in_f; i += 256) {
+        yh[i] = half(xt[i] * float(ix[i]) * inv_sc);
+    }
+}
+
+// Dense Attention AMX GEMM: Y[T, out_f] = X[T, in_f] @ W[out_f, in_f]^T
+// BM=32, BN=32, BK=32 | 128 threads (4 SGs) | 12.5 KB SRAM
+kernel void lut_amx_gemm(
+    device const uint2* codes4 [[buffer(0)]],
+    device const half4* cb4    [[buffer(1)]],
+    device const half*  ao     [[buffer(2)]],
+    device const half4* xh4    [[buffer(3)]],
+    device const float* xsc    [[buffer(4)]],
+    device float*       out    [[buffer(5)]],
+    constant GemmP& p          [[buffer(6)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint s_shared[2048]; // 8 KB: s_cb (1024 half4) during K-loop, s_out (32x32 float) after!
+    threadgroup half s_W[32 * 36];   // 2.25 KB
+    threadgroup half s_X[32 * 36];   // 2.25 KB
+
+    threadgroup half4* s_cb = (threadgroup half4*)s_shared;
+    for (uint i = tid; i < 1024; i += 128) s_cb[i] = cb4[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row_base = tgid.x * 32u;
+    uint t_base   = tgid.y * 32u;
+    uint in_f4    = p.in_f >> 2;
+    uint sg_r     = sg_id >> 1; // 0..1 (16 rows each)
+    uint sg_c     = sg_id & 1u; // 0..1 (16 cols each)
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint r_load = row_base + lane;
+    uint k4 = tid & 7u;
+    uint t0 = tid >> 3; // 0..15
+
+    for (uint g = 0; g < p.nc4; ++g) {
+        // 1. Dequantize 32x32 weight tile from 8 KB SRAM codebook
+        uint2 pk = (r_load < p.out_f) ? codes4[uint64_t(g) * p.out_f + r_load] : uint2(0u);
+        uint word = (sg_id < 2u) ? pk.x : pk.y;
+        uint sh   = (sg_id & 1u) * 16u;
+        uint c0   = (word >> sh) & 0xFFu;
+        uint c1   = (word >> (sh + 8u)) & 0xFFu;
+        half4 v0  = s_cb[c0 * 2u]      + s_cb[(256u + c1) * 2u];
+        half4 v1  = s_cb[c0 * 2u + 1u] + s_cb[(256u + c1) * 2u + 1u];
+        threadgroup half4* wdst = (threadgroup half4*)(s_W + lane * 36u + sg_id * 8u);
+        wdst[0] = v0; wdst[1] = v1;
+
+        // 2. Load 32x32 prescaled FP16 activation tile
+        uint tg0 = t_base + t0;
+        uint tg1 = t_base + t0 + 16u;
+        ((threadgroup half4*)(s_X + t0 * 36u))[k4]         = (tg0 < p.T) ? xh4[uint64_t(tg0) * in_f4 + g * 8u + k4] : half4(0.0h);
+        ((threadgroup half4*)(s_X + (t0 + 16u) * 36u))[k4] = (tg1 < p.T) ? xh4[uint64_t(tg1) * in_f4 + g * 8u + k4] : half4(0.0h);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. AMX 4-step K=32 accumulation
+        #pragma unroll
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, s_W + (sg_r * 16u + 0u) * 36u + kk, 36);
+            simdgroup_load(a1, s_W + (sg_r * 16u + 8u) * 36u + kk, 36);
+            simdgroup_load(b0, s_X + (sg_c * 16u + 0u) * 36u + kk, 36, ulong2(0, 0), true);
+            simdgroup_load(b1, s_X + (sg_c * 16u + 8u) * 36u + kk, 36, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store accumulators into aliased s_shared (32x32 float = 4 KB)
+    threadgroup float* s_out = (threadgroup float*)s_shared;
+    simdgroup_store(acc00, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 0u), 32);
+    simdgroup_store(acc01, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 8u), 32);
+    simdgroup_store(acc10, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 0u), 32);
+    simdgroup_store(acc11, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 8u), 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Coalesced write along out_f (32 lanes = 32 consecutive rows!)
+    if (r_load < p.out_f) {
+        float ao_v = float(ao[r_load]);
+        for (uint n_loc = sg_id; n_loc < 32u; n_loc += 4u) {
+            uint t_glob = t_base + n_loc;
+            if (t_glob < p.T) {
+                float val = s_out[lane * 32u + n_loc] * ao_v * xsc[t_glob];
+                uint64_t idx = uint64_t(t_glob) * p.out_f + r_load;
+                if (p.add_res != 0u) out[idx] += val; else out[idx] = val;
+            }
+        }
+    }
+}
+
+kernel void qknorm_rope_kv_batched(
+    device float*       q_buf   [[buffer(0)]],
+    device float*       k_buf   [[buffer(1)]],
+    device const float* v_buf   [[buffer(2)]],
+    device const float* q_norm  [[buffer(3)]],
+    device const float* k_norm  [[buffer(4)]],
+    device half*        k_cache [[buffer(5)]],
+    device half*        v_cache [[buffer(6)]],
+    constant QkP& p             [[buffer(7)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_sum[4];
+    threadgroup float tmp[128];
+    uint t = tgid.y;
+    uint pos = p.pos + t;
+    bool is_q = tgid.x < p.n_heads;
+    uint h = is_q ? tgid.x : (tgid.x - p.n_heads);
+    uint q_off = (t * p.n_heads + h) * p.hd + tid;
+    uint kv_off = (t * p.n_kv + h) * p.hd + tid;
+
+    float val = is_q ? q_buf[q_off] : k_buf[kv_off];
+    float ss = simd_sum(val * val);
+    if (lane == 0) sg_sum[sg_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) sg_sum[0] = rsqrt((sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]) / float(p.hd) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tmp[tid] = val * sg_sum[0] * (is_q ? q_norm[tid] : k_norm[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_hd = p.hd >> 1;
+    uint i = (tid < half_hd) ? tid : (tid - half_hd);
+    float inv_freq = exp(-float(2 * i) / float(p.hd) * log(p.rope_theta));
+    float ang = float(pos) * inv_freq;
+    float c = cos(ang), s = sin(ang);
+    float rot = (tid < half_hd) ? (tmp[i] * c - tmp[i + half_hd] * s) : (tmp[i + half_hd] * c + tmp[i] * s);
+
+    if (is_q) {
+        q_buf[q_off] = rot;
+    } else {
+        uint64_t kv_stride = uint64_t(p.n_kv) * p.hd;
+        uint64_t dst = (uint64_t(p.kv_layer_off) + uint64_t(pos)) * kv_stride + uint64_t(h) * p.hd + tid;
+        k_cache[dst] = half(rot);
+        v_cache[dst] = half(v_buf[kv_off]);
+    }
+}
+
+kernel void gqa_attn_simd_batched(
+    device const float4* q_buf4   [[buffer(0)]],
+    device const half4*  k_cache4 [[buffer(1)]],
+    device const half4*  v_cache4 [[buffer(2)]],
+    device float4*       a_out4   [[buffer(3)]],
+    constant AttnP& p             [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    uint seq_len_t = p.seq_len + t + 1u; // p.seq_len holds pos0
+    uint kv_h = h / (p.n_heads / p.n_kv);
+    uint hd4 = p.hd >> 2;
+    uint q_idx = (t * p.n_heads + h) * hd4 + lane;
+    float4 qv = q_buf4[q_idx];
+    uint64_t kv_stride4 = uint64_t(p.n_kv) * hd4;
+    uint64_t base4 = uint64_t(p.kv_layer_off) * kv_stride4 + uint64_t(kv_h) * hd4 + lane;
+
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0; s < seq_len_t; ++s) {
+        uint64_t off = base4 + uint64_t(s) * kv_stride4;
+        float score = simd_sum(dot(qv, float4(k_cache4[off]))) * p.scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float w = exp(score - m_new);
+        acc = acc * alpha + w * float4(v_cache4[off]);
+        l = l * alpha + w;
+        m = m_new;
+    }
+    a_out4[q_idx] = acc / max(l, 1e-12f);
+}
+
+kernel void moe_router_logits_batched(
+    device const float4* x4     [[buffer(0)]],
+    device const half4*  rw4    [[buffer(1)]],
+    device float*        logits [[buffer(2)]],
+    constant RoutP& p           [[buffer(3)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint e = tgid.x * 8u + sg_id;
+    uint t = tgid.y;
+    if (e >= p.n_exp) return;
+    uint d4 = p.d >> 2;
+    device const float4* xt  = x4  + uint64_t(t) * d4;
+    device const half4*  row = rw4 + uint64_t(e) * d4;
+    float s = 0.0f;
+    for (uint j = lane; j < d4; j += 32) s += dot(xt[j], float4(row[j]));
+    float tot = simd_sum(s);
+    if (lane == 0) logits[uint64_t(t) * p.n_exp + e] = tot;
+}
+
+kernel void moe_router_select_batched(
+    device const float* logits [[buffer(0)]],
+    device uint*        eids   [[buffer(1)]],
+    device float*       ewts   [[buffer(2)]],
+    constant RoutP& p          [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup float probs[128];
+    uint t = tgid.y;
+    if (tid < p.n_exp) probs[tid] = logits[uint64_t(t) * p.n_exp + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (uint e = 0; e < p.n_exp; ++e) mx = max(mx, probs[e]);
+        float sum_e = 0.0f;
+        for (uint e = 0; e < p.n_exp; ++e) { float v = exp(probs[e] - mx); probs[e] = v; sum_e += v; }
+        float inv_s = 1.0f / max(sum_e, 1e-12f);
+        for (uint e = 0; e < p.n_exp; ++e) probs[e] *= inv_s;
+        float top_sum = 0.0f;
+        uint base = t * p.top_k;
+        for (uint k = 0; k < p.top_k; ++k) {
+            uint best_e = 0; float best_v = -1.0f;
+            for (uint e = 0; e < p.n_exp; ++e) { if (probs[e] > best_v) { best_v = probs[e]; best_e = e; } }
+            eids[base + k] = best_e; ewts[base + k] = best_v; top_sum += best_v; probs[best_e] = -2.0f;
+        }
+        if (p.norm_topk != 0 && top_sum > 1e-12f) {
+            float inv_t = 1.0f / top_sum;
+            for (uint k = 0; k < p.top_k; ++k) ewts[base + k] *= inv_t;
+        }
+    }
+}
+
+// Zero-atomic GPU bucketing of T*8 token-expert pairs across 128 experts (1 TG x 128 threads)
+kernel void moe_bucket_experts(
+    device const uint*  eids        [[buffer(0)]],
+    device const float* ewts        [[buffer(1)]],
+    device uint*        exp_count   [[buffer(2)]],
+    device uint*        exp_offset  [[buffer(3)]],
+    device uint*        sorted_tok  [[buffer(4)]],
+    device uint*        sorted_exp  [[buffer(5)]],
+    device float*       sorted_wt   [[buffer(6)]],
+    device uint*        tok_to_slot [[buffer(7)]],
+    constant BuckP& p               [[buffer(8)]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint sg_tot[4];
+    uint e = tid;
+    uint n_pairs = p.T * p.top_k;
+    uint cnt = 0;
+    if (e < p.n_exp) {
+        for (uint i = 0; i < n_pairs; ++i) {
+            if (eids[i] == e) cnt++;
+        }
+        exp_count[e] = cnt;
+    }
+    uint sg_off = simd_prefix_exclusive_sum(cnt);
+    uint sg_sum = simd_sum(cnt);
+    if (lane == 0) sg_tot[sg_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = 0;
+    for (uint s = 0; s < sg_id; ++s) base += sg_tot[s];
+    uint my_off = base + sg_off;
+    if (e < p.n_exp) {
+        exp_offset[e] = my_off;
+        uint cur = my_off;
+        for (uint i = 0; i < n_pairs; ++i) {
+            if (eids[i] == e) {
+                sorted_tok[cur] = i / p.top_k;
+                sorted_exp[cur] = e;
+                sorted_wt[cur]  = ewts[i];
+                tok_to_slot[i]  = cur;
+                cur++;
+            }
+        }
+    }
+}
+
+// Unified 12.5 KB SRAM BM=32 BN=32 depth=1 MoE Gate (mode=0) & Up+SwiGLU in-place (mode=1)
+kernel void moe_gu_amx_32x32(
+    device const uint2* codes4     [[buffer(0)]],
+    device const half4* cb4        [[buffer(1)]],
+    device const half*  ao         [[buffer(2)]],
+    device const half4* xh4        [[buffer(3)]],
+    device const float* xsc        [[buffer(4)]],
+    device const uint*  exp_count  [[buffer(5)]],
+    device const uint*  exp_offset [[buffer(6)]],
+    device const uint*  sorted_tok [[buffer(7)]],
+    device float*       h_mid      [[buffer(8)]],
+    constant MoeBmP& p             [[buffer(9)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint eid = tgid.y;
+    uint cnt = exp_count[eid];
+    if (cnt == 0u) return;
+
+    threadgroup uint s_shared[2048]; // 8 KB: cb4 during K-loop, 32x32 float s_out after
+    threadgroup half s_W[32 * 36];   // 2.25 KB
+    threadgroup half s_X[32 * 36];   // 2.25 KB
+
+    uint row_base = tgid.x * 32u;
+    uint exp_off  = exp_offset[eid];
+    uint in_f4    = p.in_f >> 2;
+    uint r_load   = row_base + lane;
+    uint sg_r     = sg_id >> 1;
+    uint sg_c     = sg_id & 1u;
+    uint k4       = tid & 7u;
+    uint t0       = tid >> 3;
+    device const uint2* ec = codes4 + uint64_t(eid) * p.exp_stride_u2;
+
+    for (uint t_start = 0; t_start < cnt; t_start += 32u) {
+        threadgroup half4* s_cb = (threadgroup half4*)s_shared;
+        for (uint i = tid; i < 1024; i += 128) s_cb[i] = cb4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        uint sl0 = t_start + t0, sl1 = t_start + t0 + 16u;
+        bool v0 = (sl0 < cnt), v1 = (sl1 < cnt);
+        uint tok0 = v0 ? sorted_tok[exp_off + sl0] : 0u;
+        uint tok1 = v1 ? sorted_tok[exp_off + sl1] : 0u;
+
+        for (uint g = 0; g < p.nc4; ++g) {
+            uint2 pk = (r_load < p.out_f) ? ec[uint64_t(g) * p.out_f + r_load] : uint2(0u);
+            uint word = (sg_id < 2u) ? pk.x : pk.y;
+            uint sh = (sg_id & 1u) * 16u;
+            uint c0 = (word >> sh) & 0xFFu;
+            uint c1 = (word >> (sh + 8u)) & 0xFFu;
+            threadgroup half4* wdst = (threadgroup half4*)(s_W + lane * 36u + sg_id * 8u);
+            wdst[0] = s_cb[c0 * 2u]      + s_cb[(256u + c1) * 2u];
+            wdst[1] = s_cb[c0 * 2u + 1u] + s_cb[(256u + c1) * 2u + 1u];
+
+            ((threadgroup half4*)(s_X + t0 * 36u))[k4]         = v0 ? xh4[uint64_t(tok0) * in_f4 + g * 8u + k4] : half4(0.0h);
+            ((threadgroup half4*)(s_X + (t0 + 16u) * 36u))[k4] = v1 ? xh4[uint64_t(tok1) * in_f4 + g * 8u + k4] : half4(0.0h);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, s_W + (sg_r * 16u + 0u) * 36u + kk, 36);
+                simdgroup_load(a1, s_W + (sg_r * 16u + 8u) * 36u + kk, 36);
+                simdgroup_load(b0, s_X + (sg_c * 16u + 0u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_load(b1, s_X + (sg_c * 16u + 8u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* s_out = (threadgroup float*)s_shared;
+        simdgroup_store(acc00, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc01, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 8u), 32);
+        simdgroup_store(acc10, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc11, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 8u), 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_load < p.out_f) {
+            float ao_v = float(ao[uint64_t(eid) * p.out_f + r_load]);
+            for (uint n_loc = sg_id; n_loc < 32u; n_loc += 4u) {
+                uint sl = t_start + n_loc;
+                if (sl < cnt) {
+                    uint tok = sorted_tok[exp_off + sl];
+                    float val = s_out[lane * 32u + n_loc] * ao_v * xsc[tok];
+                    uint64_t dst = uint64_t(exp_off + sl) * p.out_f + r_load;
+                    if (p.mode == 0u) {
+                        h_mid[dst] = val;
+                    } else {
+                        float gv = h_mid[dst];
+                        h_mid[dst] = (gv / (1.0f + exp(-gv))) * val;
+                    }
+                }
+            }
+        }
+        if (t_start + 32u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 12.5 KB SRAM BM=32 BN=32 depth=1 MoE Down_proj (per-expert codebook)
+kernel void moe_down_amx_32x32(
+    device const uint2* d_codes    [[buffer(0)]],
+    device const half4* d_cb4      [[buffer(1)]],
+    device const half*  d_ao       [[buffer(2)]],
+    device const half4* hm_h4      [[buffer(3)]],
+    device const float* hm_sc      [[buffer(4)]],
+    device const uint*  exp_count  [[buffer(5)]],
+    device const uint*  exp_offset [[buffer(6)]],
+    device const float* sorted_wt  [[buffer(7)]],
+    device float*       dn_out     [[buffer(8)]],
+    constant MoeBmP& p             [[buffer(9)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint eid = tgid.y;
+    uint cnt = exp_count[eid];
+    if (cnt == 0u) return;
+
+    threadgroup uint s_shared[2048]; // 8 KB: per-expert cb4 during K-loop, 32x32 float s_out after
+    threadgroup half s_W[32 * 36];   // 2.25 KB
+    threadgroup half s_X[32 * 36];   // 2.25 KB
+
+    uint row_base = tgid.x * 32u;
+    uint exp_off  = exp_offset[eid];
+    uint in_f4    = p.in_f >> 2;
+    uint r_load   = row_base + lane;
+    uint sg_r     = sg_id >> 1;
+    uint sg_c     = sg_id & 1u;
+    uint k4       = tid & 7u;
+    uint t0       = tid >> 3;
+    device const uint2* dc = d_codes + uint64_t(eid) * p.exp_stride_u2;
+    device const half4* e_cb4 = d_cb4 + uint64_t(eid) * 1024u;
+
+    for (uint t_start = 0; t_start < cnt; t_start += 32u) {
+        threadgroup half4* s_cb = (threadgroup half4*)s_shared;
+        for (uint i = tid; i < 1024; i += 128) s_cb[i] = e_cb4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        uint sl0 = t_start + t0, sl1 = t_start + t0 + 16u;
+        bool v0 = (sl0 < cnt), v1 = (sl1 < cnt);
+
+        for (uint g = 0; g < p.nc4; ++g) {
+            uint2 pk = (r_load < p.out_f) ? dc[uint64_t(g) * p.out_f + r_load] : uint2(0u);
+            uint word = (sg_id < 2u) ? pk.x : pk.y;
+            uint sh = (sg_id & 1u) * 16u;
+            uint c0 = (word >> sh) & 0xFFu;
+            uint c1 = (word >> (sh + 8u)) & 0xFFu;
+            threadgroup half4* wdst = (threadgroup half4*)(s_W + lane * 36u + sg_id * 8u);
+            wdst[0] = s_cb[c0 * 2u]      + s_cb[(256u + c1) * 2u];
+            wdst[1] = s_cb[c0 * 2u + 1u] + s_cb[(256u + c1) * 2u + 1u];
+
+            ((threadgroup half4*)(s_X + t0 * 36u))[k4]         = v0 ? hm_h4[uint64_t(exp_off + sl0) * in_f4 + g * 8u + k4] : half4(0.0h);
+            ((threadgroup half4*)(s_X + (t0 + 16u) * 36u))[k4] = v1 ? hm_h4[uint64_t(exp_off + sl1) * in_f4 + g * 8u + k4] : half4(0.0h);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, s_W + (sg_r * 16u + 0u) * 36u + kk, 36);
+                simdgroup_load(a1, s_W + (sg_r * 16u + 8u) * 36u + kk, 36);
+                simdgroup_load(b0, s_X + (sg_c * 16u + 0u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_load(b1, s_X + (sg_c * 16u + 8u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* s_out = (threadgroup float*)s_shared;
+        simdgroup_store(acc00, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc01, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 8u), 32);
+        simdgroup_store(acc10, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc11, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 8u), 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_load < p.out_f) {
+            float ao_v = float(d_ao[uint64_t(eid) * p.out_f + r_load]);
+            for (uint n_loc = sg_id; n_loc < 32u; n_loc += 4u) {
+                uint sl = t_start + n_loc;
+                if (sl < cnt) {
+                    uint slot = exp_off + sl;
+                    dn_out[uint64_t(slot) * p.out_f + r_load] = s_out[lane * 32u + n_loc] * ao_v * hm_sc[slot] * sorted_wt[slot];
+                }
+            }
+        }
+        if (t_start + 32u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Deterministic scatter-add of top-8 expert outputs per token (zero float atomics!)
+kernel void moe_scatter_add_batched(
+    device const float* dn_out      [[buffer(0)]],
+    device const uint*  tok_to_slot [[buffer(1)]],
+    device float*       hidden      [[buffer(2)]],
+    constant MoeBmP& p              [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint r = gid.x, t = gid.y;
+    if (r >= p.out_f || t >= p.T) return;
+    float s = 0.0f;
+    uint base = t * p.top_k;
+    for (uint k = 0; k < p.top_k; ++k) {
+        uint slot = tok_to_slot[base + k];
+        s += dn_out[uint64_t(slot) * p.out_f + r];
+    }
+    hidden[uint64_t(t) * p.out_f + r] += s;
+}
 """#
 
-struct EmbP   { var tokId: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UInt32 }
-struct NormP  { var d: UInt32; var eps: Float; var pad0: UInt32; var pad1: UInt32 }
-struct BuildP { var inF: UInt32; var nc: UInt32; var pad0: UInt32; var pad1: UInt32 }
-struct MvP    { var outF: UInt32; var nc4: UInt32; var splitK: UInt32; var pad: UInt32 }
-struct QkvP   { var qOut: UInt32; var kvOut: UInt32; var nc4: UInt32; var splitK: UInt32 }
-struct RedP   { var outF: UInt32; var splitK: UInt32; var addRes: UInt32; var pad: UInt32 }
-struct QkP    { var nHeads: UInt32; var nKv: UInt32; var hd: UInt32; var pos: UInt32; var ropeTheta: Float; var eps: Float; var kvLayerOff: UInt32; var kvMaxSeq: UInt32 }
-struct AttnP  { var nHeads: UInt32; var nKv: UInt32; var hd: UInt32; var seqLen: UInt32; var kvLayerOff: UInt32; var kvMaxSeq: UInt32; var scale: Float; var pad: UInt32 }
-struct RoutP  { var nExp: UInt32; var d: UInt32; var topK: UInt32; var normTopk: UInt32 }
-struct MoeGUP { var inter: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var pad: UInt32 }
-struct MoeDnP { var outF: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var pad: UInt32 }
-struct LmP    { var vocab: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct EmbP    { var tokId: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct EmbBatP { var d: UInt32; var T: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct NormP   { var d: UInt32; var eps: Float; var pad0: UInt32; var pad1: UInt32 }
+struct BuildP  { var inF: UInt32; var nc: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct MvP     { var outF: UInt32; var nc4: UInt32; var splitK: UInt32; var pad: UInt32 }
+struct QkvP    { var qOut: UInt32; var kvOut: UInt32; var nc4: UInt32; var splitK: UInt32 }
+struct RedP    { var outF: UInt32; var splitK: UInt32; var addRes: UInt32; var pad: UInt32 }
+struct QkP     { var nHeads: UInt32; var nKv: UInt32; var hd: UInt32; var pos: UInt32; var ropeTheta: Float; var eps: Float; var kvLayerOff: UInt32; var kvMaxSeq: UInt32 }
+struct AttnP   { var nHeads: UInt32; var nKv: UInt32; var hd: UInt32; var seqLen: UInt32; var kvLayerOff: UInt32; var kvMaxSeq: UInt32; var scale: Float; var pad: UInt32 }
+struct RoutP   { var nExp: UInt32; var d: UInt32; var topK: UInt32; var normTopk: UInt32 }
+struct MoeGUP  { var inter: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var pad: UInt32 }
+struct MoeDnP  { var outF: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var pad: UInt32 }
+struct LmP     { var vocab: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct PrepXP  { var inF: UInt32; var T: UInt32; var pad0: UInt32; var pad1: UInt32 }
+struct GemmP   { var outF: UInt32; var inF: UInt32; var nc4: UInt32; var T: UInt32; var addRes: UInt32; var pad0: UInt32; var pad1: UInt32; var pad2: UInt32 }
+struct BuckP   { var T: UInt32; var topK: UInt32; var nExp: UInt32; var pad: UInt32 }
+struct MoeBmP  { var outF: UInt32; var inF: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var T: UInt32; var topK: UInt32; var mode: UInt32; var pad1: UInt32 }
 
 // MARK: - Byte-Level BPE Tokenizer (Exact Hugging Face tokenizer.json)
 
@@ -484,7 +1130,6 @@ final class BPETokenizer {
             return nil
         }
 
-        // Build GPT-2 byte <-> unicode scalar bijection
         var bs: [Int] = []
         bs.append(contentsOf: 33...126)
         bs.append(contentsOf: 161...172)
@@ -492,11 +1137,7 @@ final class BPETokenizer {
         var cs = bs
         var n = 0
         for b in 0..<256 {
-            if !bs.contains(b) {
-                bs.append(b)
-                cs.append(256 + n)
-                n += 1
-            }
+            if !bs.contains(b) { bs.append(b); cs.append(256 + n); n += 1 }
         }
         var b2s = [String](repeating: "", count: 256)
         var s2b: [UInt32: UInt8] = [:]
@@ -509,30 +1150,22 @@ final class BPETokenizer {
         self.vocabToId = rawVocab
         self.vocabCount = rawVocab.count
 
-        // Parse merges (supports both "a b" strings and ["a", "b"] arrays)
         var ranks: [String: Int] = [:]
         ranks.reserveCapacity(rawMerges.count)
         for (idx, item) in rawMerges.enumerated() {
-            if let s = item as? String {
-                ranks[s] = idx
-            } else if let pair = item as? [String], pair.count == 2 {
-                ranks[pair[0] + " " + pair[1]] = idx
-            }
+            if let s = item as? String { ranks[s] = idx }
+            else if let pair = item as? [String], pair.count == 2 { ranks[pair[0] + " " + pair[1]] = idx }
         }
         self.mergeRanks = ranks
         self.mergeCount = ranks.count
 
-        // Build exact id -> raw UTF-8 bytes table
         var idBytes = [[UInt8]](repeating: [], count: vocabSize)
         for (tokStr, id) in rawVocab where id >= 0 && id < vocabSize {
             var bytes: [UInt8] = []
             bytes.reserveCapacity(tokStr.unicodeScalars.count)
             for sc in tokStr.unicodeScalars {
-                if let b = s2b[sc.value] {
-                    bytes.append(b)
-                } else {
-                    bytes.append(contentsOf: String(sc).utf8)
-                }
+                if let b = s2b[sc.value] { bytes.append(b) }
+                else { bytes.append(contentsOf: String(sc).utf8) }
             }
             idBytes[id] = bytes
         }
@@ -541,9 +1174,7 @@ final class BPETokenizer {
         if let added = root["added_tokens"] as? [[String: Any]] {
             for item in added {
                 if let id = item["id"] as? Int, let content = item["content"] as? String {
-                    if id >= 0 && id < vocabSize {
-                        idBytes[id] = Array(content.utf8)
-                    }
+                    if id >= 0 && id < vocabSize { idBytes[id] = Array(content.utf8) }
                     specials.append((content, id))
                 }
             }
@@ -552,7 +1183,6 @@ final class BPETokenizer {
         self.specialTokens = specials
         self.idToBytes = idBytes
 
-        // Extract pre-tokenizer regex from tokenizer.json if present
         var pattern = BPETokenizer.defaultQwenPattern
         if let pre = root["pre_tokenizer"] as? [String: Any] {
             if let list = pre["pretokenizers"] as? [[String: Any]] {
@@ -584,14 +1214,11 @@ final class BPETokenizer {
 
         while word.count > 1 {
             var bestRank = Int.max
-            var bestFirst = ""
-            var bestSecond = ""
+            var bestFirst = "", bestSecond = ""
             for i in 0..<(word.count - 1) {
                 let key = word[i] + " " + word[i + 1]
                 if let r = mergeRanks[key], r < bestRank {
-                    bestRank = r
-                    bestFirst = word[i]
-                    bestSecond = word[i + 1]
+                    bestRank = r; bestFirst = word[i]; bestSecond = word[i + 1]
                 }
             }
             if bestRank == Int.max { break }
@@ -600,11 +1227,9 @@ final class BPETokenizer {
             var i = 0
             while i < word.count {
                 if i + 1 < word.count && word[i] == bestFirst && word[i + 1] == bestSecond {
-                    nextWord.append(bestFirst + bestSecond)
-                    i += 2
+                    nextWord.append(bestFirst + bestSecond); i += 2
                 } else {
-                    nextWord.append(word[i])
-                    i += 1
+                    nextWord.append(word[i]); i += 1
                 }
             }
             word = nextWord
@@ -612,9 +1237,7 @@ final class BPETokenizer {
 
         var ids: [Int] = []
         ids.reserveCapacity(word.count)
-        for sym in word {
-            if let id = vocabToId[sym] { ids.append(id) }
-        }
+        for sym in word { if let id = vocabToId[sym] { ids.append(id) } }
         if pieceCache.count < 65536 { pieceCache[piece] = ids }
         return ids
     }
@@ -625,31 +1248,21 @@ final class BPETokenizer {
         let ns = normalized as NSString
         let matches = regex.matches(in: normalized, range: NSRange(location: 0, length: ns.length))
         var out: [Int] = []
-        for m in matches {
-            let piece = ns.substring(with: m.range)
-            out.append(contentsOf: encodePiece(piece))
-        }
+        for m in matches { out.append(contentsOf: encodePiece(ns.substring(with: m.range))) }
         return out
     }
 
     func encode(_ text: String, allowSpecial: Bool = false) -> [Int] {
-        if !allowSpecial || specialTokens.isEmpty {
-            return encodePlain(text)
-        }
+        if !allowSpecial || specialTokens.isEmpty { return encodePlain(text) }
         var out: [Int] = []
-        var cur = text.startIndex
-        var bufStart = cur
+        var cur = text.startIndex, bufStart = cur
         while cur < text.endIndex {
             var matched: (String, Int)? = nil
             for (st, id) in specialTokens {
-                if text[cur...].hasPrefix(st) {
-                    matched = (st, id); break
-                }
+                if text[cur...].hasPrefix(st) { matched = (st, id); break }
             }
             if let (st, id) = matched {
-                if bufStart < cur {
-                    out.append(contentsOf: encodePlain(String(text[bufStart..<cur])))
-                }
+                if bufStart < cur { out.append(contentsOf: encodePlain(String(text[bufStart..<cur]))) }
                 out.append(id)
                 cur = text.index(cur, offsetBy: st.count)
                 bufStart = cur
@@ -657,24 +1270,18 @@ final class BPETokenizer {
                 cur = text.index(after: cur)
             }
         }
-        if bufStart < text.endIndex {
-            out.append(contentsOf: encodePlain(String(text[bufStart..<text.endIndex])))
-        }
+        if bufStart < text.endIndex { out.append(contentsOf: encodePlain(String(text[bufStart..<text.endIndex]))) }
         return out
     }
 }
 
 func flushValidUTF8(_ buf: inout [UInt8]) -> String {
     if buf.isEmpty { return "" }
-    if let s = String(bytes: buf, encoding: .utf8) {
-        buf.removeAll(keepingCapacity: true)
-        return s
-    }
+    if let s = String(bytes: buf, encoding: .utf8) { buf.removeAll(keepingCapacity: true); return s }
     for trim in 1...min(3, buf.count) {
         let cut = buf.count - trim
         if cut > 0, let s = String(bytes: buf[0..<cut], encoding: .utf8) {
-            buf = Array(buf[cut...])
-            return s
+            buf = Array(buf[cut...]); return s
         }
     }
     if buf.count >= 4 {
@@ -715,15 +1322,17 @@ if args.count < 2 {
       --chat                    Interactive multi-turn ChatML REPL (/clear, /stats, /quit)
       --prompt "..."            Single-turn prompt
       --system "..."            Optional system prompt
-      --max_tokens 512          Max tokens per turn (default: 512 in --chat/--serve, 256 in --prompt)
-      --ctx 4096                KV cache capacity: 256..32768 (default: 4096 = 403 MB, 8192 = 805 MB)
+      --max_tokens 512          Max tokens per turn
+      --ctx 4096                KV cache capacity: 256..32768 (default: 4096)
+      --prefill_chunk 512       Batched AMX prefill chunk size: 1..512 (default: 512; 1 = legacy T=1)
+      --bench_prefill 1024      Run batched AMX vs T=1 prefill parity + speed benchmark
       --temp 0.7                Sampling temperature (Qwen3-Instruct-2507 default: 0.7; 0 = greedy)
       --top_p 0.8               Nucleus Top-P (default: 0.8)
       --top_k 20                Top-K (default: 20)
       --presence_penalty 1.0    Presence penalty (default: 1.0)
       --greedy                  Force deterministic argmax decoding
-      --bench_tokens 128        Benchmark decode tokens when no mode flag is passed
-      --eval_stdin              Machine mode for eval_30b_moe_metal.py
+      --bench_tokens 128        Decode benchmark tokens when no mode flag is passed
+      --eval_stdin              Machine mode for eval_30b_moe_metal.py (uses batched prefill!)
       --tokenize_stdin          Verify BPE token IDs line-by-line from stdin
     """)
     exit(1)
@@ -740,6 +1349,8 @@ var servePort: UInt16 = 8080
 var modelName = "qwen3-30b-a3b-tilelut"
 var maxTokens = -1
 var benchTokens = 128
+var benchPrefill = 0
+var prefillChunkSize = 512
 var maxSeq = 4096
 var temp: Float = 0.7
 var topP: Float = 0.8
@@ -765,6 +1376,11 @@ while iArg < args.count {
     else if flag == "--model_name" && iArg + 1 < args.count { modelName = args[iArg + 1]; iArg += 2 }
     else if flag == "--max_tokens" && iArg + 1 < args.count { maxTokens = Int(args[iArg + 1]) ?? 512; iArg += 2 }
     else if flag == "--ctx" && iArg + 1 < args.count { maxSeq = max(256, min(32768, Int(args[iArg + 1]) ?? 4096)); iArg += 2 }
+    else if flag == "--prefill_chunk" && iArg + 1 < args.count { prefillChunkSize = max(1, min(512, Int(args[iArg + 1]) ?? 512)); iArg += 2 }
+    else if flag == "--bench_prefill" {
+        if iArg + 1 < args.count, let n = Int(args[iArg + 1]) { benchPrefill = n; iArg += 2 }
+        else { benchPrefill = 1024; iArg += 1 }
+    }
     else if flag == "--temp" && iArg + 1 < args.count { temp = Float(args[iArg + 1]) ?? 0.7; iArg += 2 }
     else if flag == "--top_p" && iArg + 1 < args.count { topP = Float(args[iArg + 1]) ?? 0.8; iArg += 2 }
     else if flag == "--top_k" && iArg + 1 < args.count { topKVal = max(1, Int(args[iArg + 1]) ?? 20); iArg += 2 }
@@ -777,8 +1393,8 @@ while iArg < args.count {
 }
 if maxTokens < 0 { maxTokens = (chatMode || serveMode) ? 512 : 256 }
 if evalStdin && maxSeq > 2048 { maxSeq = 2048 }
+if benchPrefill > 0 && maxSeq < benchPrefill + 64 { maxSeq = benchPrefill + 64 }
 
-// Fast path: --tokenize_stdin skips Metal init completely for instant BPE testing
 if tokenizeStdin {
     let tPath = tokenizerPathArg ?? autoFindTokenizer(modelPath: modelPath)
     guard let p = tPath, let bpe = BPETokenizer(path: p, vocabSize: 151936) else {
@@ -786,8 +1402,7 @@ if tokenizeStdin {
     }
     while let line = readLine() {
         let decodedLine = line.replacingOccurrences(of: "\\n", with: "\n")
-        let ids = bpe.encode(decodedLine, allowSpecial: false)
-        print(ids.map(String.init).joined(separator: " "))
+        print(bpe.encode(decodedLine, allowSpecial: false).map(String.init).joined(separator: " "))
         fflush(stdout)
     }
     exit(0)
@@ -839,6 +1454,7 @@ guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() e
 let lib = try dev.makeLibrary(source: metalSrc, options: nil)
 func mkP(_ n: String) throws -> MTLComputePipelineState { try dev.makeComputePipelineState(function: lib.makeFunction(name: n)!) }
 
+// T=1 Decode Pipelines
 let pEmb = try mkP("embed_int8"), pNorm = try mkP("rms_norm")
 let pBuild = try mkP("build_lut"), pBuild3 = try mkP("build_lut_3"), pBuild2 = try mkP("build_lut_2"), pBuildDn = try mkP("build_lut_moe_down")
 let pQkv = try mkP("mv_qkv_fused"), pMv = try mkP("mv_l1_sk"), pRed = try mkP("reduce_sk")
@@ -846,6 +1462,16 @@ let pQk = try mkP("qknorm_rope_kv"), pAttn = try mkP("gqa_attn_simd")
 let pRoutLog = try mkP("moe_router_logits"), pRoutSel = try mkP("moe_router_select")
 let pMoeGU = try mkP("moe_gate_up_swiglu_fused"), pMoeDn = try mkP("moe_down_l1"), pSum8 = try mkP("moe_sum8_residual")
 let pLM = try mkP("lm_head_int8")
+
+// Batched AMX Prefill Pipelines
+let pEmbBat = try mkP("embed_int8_batched"), pNormBat = try mkP("rms_norm_batched")
+let pPrepX = try mkP("prep_x_fp16"), pPrepXDn = try mkP("prep_x_fp16_moe_down")
+let pAmxGemm = try mkP("lut_amx_gemm")
+let pQkBat = try mkP("qknorm_rope_kv_batched"), pAttnBat = try mkP("gqa_attn_simd_batched")
+let pRoutLogBat = try mkP("moe_router_logits_batched"), pRoutSelBat = try mkP("moe_router_select_batched")
+let pBucket = try mkP("moe_bucket_experts")
+let pMoeGUBat = try mkP("moe_gu_amx_32x32"), pMoeDnBat = try mkP("moe_down_amx_32x32")
+let pScatterBat = try mkP("moe_scatter_add_batched")
 
 func makeNoCopy(offset: Int, bytes: Int) -> MTLBuffer {
     let len = min(align16K(bytes), fileSize - offset)
@@ -882,6 +1508,8 @@ let bpeTokenizer: BPETokenizer? = evalStdin ? nil : {
 }()
 let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
 
+// Scratch Buffers (T=1 + Batched T<=64 = ~10.8 MB total)
+let MAX_CHUNK = 512
 let kvBytesTotal = 2 * nL * maxSeq * kvOut * 2
 let hiddenBuf = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
 let normBuf   = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
@@ -903,7 +1531,31 @@ let logitsBuf = dev.makeBuffer(length: V * 4, options: .storageModeShared)!
 let kCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
 let vCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
 
-// MARK: - Inference Step & Sampling
+// Batched Prefill Scratch Buffers (MAX_CHUNK = 64)
+let tokIdsBatBuf = dev.makeBuffer(length: MAX_CHUNK * 4, options: .storageModeShared)!
+let hiddenBatBuf = dev.makeBuffer(length: MAX_CHUNK * d * 4, options: .storageModeShared)!
+let normBatBuf   = dev.makeBuffer(length: MAX_CHUNK * d * 4, options: .storageModeShared)!
+let qBatBuf      = dev.makeBuffer(length: MAX_CHUNK * qOut * 4, options: .storageModeShared)!
+let kBatBuf      = dev.makeBuffer(length: MAX_CHUNK * kvOut * 4, options: .storageModeShared)!
+let vBatBuf      = dev.makeBuffer(length: MAX_CHUNK * kvOut * 4, options: .storageModeShared)!
+let attnBatBuf   = dev.makeBuffer(length: MAX_CHUNK * qOut * 4, options: .storageModeShared)!
+let xHalfABuf    = dev.makeBuffer(length: MAX_CHUNK * qOut * 2, options: .storageModeShared)!
+let xScaleABuf   = dev.makeBuffer(length: MAX_CHUNK * 4, options: .storageModeShared)!
+let routLogBatBuf = dev.makeBuffer(length: MAX_CHUNK * nExp * 4, options: .storageModeShared)!
+let eidsBatBuf   = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let ewtsBatBuf   = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let expCntBuf    = dev.makeBuffer(length: nExp * 4, options: .storageModeShared)!
+let expOffBuf    = dev.makeBuffer(length: nExp * 4, options: .storageModeShared)!
+let sortTokBuf   = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let sortExpBuf   = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let sortWtBuf    = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let tok2SlotBuf  = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let hMidBatBuf   = dev.makeBuffer(length: MAX_CHUNK * topK * inter * 4, options: .storageModeShared)!
+let hMidHalfBuf  = dev.makeBuffer(length: MAX_CHUNK * topK * inter * 2, options: .storageModeShared)!
+let hMidScaleBuf = dev.makeBuffer(length: MAX_CHUNK * topK * 4, options: .storageModeShared)!
+let dnOutBatBuf  = dev.makeBuffer(length: MAX_CHUNK * topK * d * 4, options: .storageModeShared)!
+
+// MARK: - Inference Steps (T=1 Decode + Batched AMX Prefill)
 
 func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Double) {
     let t0 = CFAbsoluteTimeGetCurrent()
@@ -1049,6 +1701,182 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
     return ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
 }
 
+// Batched AMX Prefill Chunk (2 <= T <= 64)
+func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool) -> (wallMs: Double, gpuMs: Double) {
+    let T = toks.count
+    let tp = tokIdsBatBuf.contents().assumingMemoryBound(to: UInt32.self)
+    for (idx, tok) in toks.enumerated() { tp[idx] = UInt32(tok) }
+
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let cb = q.makeCommandBuffer()!
+    let enc = cb.makeComputeCommandEncoder()!
+
+    var ep = EmbBatP(d: UInt32(d), T: UInt32(T), pad0: 0, pad1: 0)
+    enc.setComputePipelineState(pEmbBat)
+    enc.setBuffer(embQBuf, offset: 0, index: 0); enc.setBuffer(embScBuf, offset: 0, index: 1)
+    enc.setBuffer(tokIdsBatBuf, offset: 0, index: 2); enc.setBuffer(hiddenBatBuf, offset: 0, index: 3)
+    enc.setBytes(&ep, length: MemoryLayout<EmbBatP>.stride, index: 4)
+    enc.dispatchThreadgroups(MTLSize(width: (d + 255)/256, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+    var np = NormP(d: UInt32(d), eps: rmsEps, pad0: 0, pad1: 0)
+    var prepD = PrepXP(inF: UInt32(d), T: UInt32(T), pad0: 0, pad1: 0)
+    var prepQ = PrepXP(inF: UInt32(qOut), T: UInt32(T), pad0: 0, pad1: 0)
+    var prepDn = PrepXP(inF: UInt32(inter), T: UInt32(T * topK), pad0: 0, pad1: 0)
+    var gpQ  = GemmP(outF: UInt32(qOut),  inF: UInt32(d),    nc4: UInt32(d/32),    T: UInt32(T), addRes: 0, pad0: 0, pad1: 0, pad2: 0)
+    var gpKV = GemmP(outF: UInt32(kvOut), inF: UInt32(d),    nc4: UInt32(d/32),    T: UInt32(T), addRes: 0, pad0: 0, pad1: 0, pad2: 0)
+    var gpO  = GemmP(outF: UInt32(d),     inF: UInt32(qOut), nc4: UInt32(qOut/32), T: UInt32(T), addRes: 1, pad0: 0, pad1: 0, pad2: 0)
+    var routP = RoutP(nExp: UInt32(nExp), d: UInt32(d), topK: UInt32(topK), normTopk: UInt32(normTopk))
+    var buckP = BuckP(T: UInt32(T), topK: UInt32(topK), nExp: UInt32(nExp), pad: 0)
+    var moeGateP = MoeBmP(outF: UInt32(inter), inF: UInt32(d),     nc4: UInt32(d/32),     expStrideU2: UInt32(gExpStrideU2), T: UInt32(T), topK: UInt32(topK), mode: 0, pad1: 0)
+    var moeUpP   = MoeBmP(outF: UInt32(inter), inF: UInt32(d),     nc4: UInt32(d/32),     expStrideU2: UInt32(gExpStrideU2), T: UInt32(T), topK: UInt32(topK), mode: 1, pad1: 0)
+    var moeDnP   = MoeBmP(outF: UInt32(d),     inF: UInt32(inter), nc4: UInt32(inter/32), expStrideU2: UInt32(dExpStrideU2), T: UInt32(T), topK: UInt32(topK), mode: 0, pad1: 0)
+
+    let nTiles32 = (T + 31) / 32
+
+    for l in 0..<nL {
+        let lb = layerBufs[l]
+
+        // 1) Input RMSNorm [T, d]
+        enc.setComputePipelineState(pNormBat)
+        enc.setBuffer(hiddenBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oInNorm, index: 1)
+        enc.setBuffer(normBatBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        // 2) Q, K, V AMX GEMMs (each prescaled by its own inv_x_rms)
+        func runDenseAmx(_ xBuf: MTLBuffer, _ ixOff: Int, _ cOff: Int, _ cbOff: Int, _ aoOff: Int,
+                         _ outBuf: MTLBuffer, _ outF: Int, _ pp: inout PrepXP, _ gp: inout GemmP) {
+            enc.setComputePipelineState(pPrepX)
+            enc.setBuffer(xBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: ixOff, index: 1)
+            enc.setBuffer(xHalfABuf, offset: 0, index: 2); enc.setBuffer(xScaleABuf, offset: 0, index: 3)
+            enc.setBytes(&pp, length: MemoryLayout<PrepXP>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: T, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+            enc.setComputePipelineState(pAmxGemm)
+            enc.setBuffer(lb, offset: cOff, index: 0); enc.setBuffer(lb, offset: cbOff, index: 1)
+            enc.setBuffer(lb, offset: aoOff, index: 2); enc.setBuffer(xHalfABuf, offset: 0, index: 3)
+            enc.setBuffer(xScaleABuf, offset: 0, index: 4); enc.setBuffer(outBuf, offset: 0, index: 5)
+            enc.setBytes(&gp, length: MemoryLayout<GemmP>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: (outF + 31)/32, height: nTiles32, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+        runDenseAmx(normBatBuf, oQIx, oQCodes, oQCb, oQAo, qBatBuf, qOut, &prepD, &gpQ)
+        runDenseAmx(normBatBuf, oKIx, oKCodes, oKCb, oKAo, kBatBuf, kvOut, &prepD, &gpKV)
+        runDenseAmx(normBatBuf, oVIx, oVCodes, oVCb, oVAo, vBatBuf, kvOut, &prepD, &gpKV)
+
+        // 3) Batched QK-Norm + RoPE + KV Write
+        var qkp = QkP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), pos: UInt32(startPos),
+                      ropeTheta: ropeTheta, eps: rmsEps, kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq))
+        enc.setComputePipelineState(pQkBat)
+        enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kBatBuf, offset: 0, index: 1)
+        enc.setBuffer(vBatBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
+        enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
+        enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
+        enc.dispatchThreadgroups(MTLSize(width: nHeads + nKv, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
+
+        // 4) Batched Causal SIMD GQA Attention (32 * T simdgroups!)
+        var ap = AttnP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), seqLen: UInt32(startPos),
+                       kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq), scale: 1.0 / sqrt(Float(hd)), pad: 0)
+        enc.setComputePipelineState(pAttnBat)
+        enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
+        enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(attnBatBuf, offset: 0, index: 3)
+        enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: nHeads, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+        // 5) O_proj AMX GEMM + residual add into hiddenBatBuf
+        runDenseAmx(attnBatBuf, oOIx, oOCodes, oOCb, oOAo, hiddenBatBuf, d, &prepQ, &gpO)
+
+        // 6) Post-Attention RMSNorm + Batched Router + GPU Expert Bucketing
+        enc.setComputePipelineState(pNormBat)
+        enc.setBuffer(hiddenBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oPostNorm, index: 1)
+        enc.setBuffer(normBatBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pRoutLogBat)
+        enc.setBuffer(normBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oRouter, index: 1)
+        enc.setBuffer(routLogBatBuf, offset: 0, index: 2); enc.setBytes(&routP, length: MemoryLayout<RoutP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: (nExp + 7)/8, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pRoutSelBat)
+        enc.setBuffer(routLogBatBuf, offset: 0, index: 0); enc.setBuffer(eidsBatBuf, offset: 0, index: 1)
+        enc.setBuffer(ewtsBatBuf, offset: 0, index: 2); enc.setBytes(&routP, length: MemoryLayout<RoutP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pBucket)
+        enc.setBuffer(eidsBatBuf, offset: 0, index: 0); enc.setBuffer(ewtsBatBuf, offset: 0, index: 1)
+        enc.setBuffer(expCntBuf, offset: 0, index: 2); enc.setBuffer(expOffBuf, offset: 0, index: 3)
+        enc.setBuffer(sortTokBuf, offset: 0, index: 4); enc.setBuffer(sortExpBuf, offset: 0, index: 5)
+        enc.setBuffer(sortWtBuf, offset: 0, index: 6); enc.setBuffer(tok2SlotBuf, offset: 0, index: 7)
+        enc.setBytes(&buckP, length: MemoryLayout<BuckP>.stride, index: 8)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        // 7) 12.5 KB SRAM BM=32 BN=32 depth=1 Gate -> In-Place Up+SwiGLU
+        enc.setComputePipelineState(pPrepX)
+        enc.setBuffer(normBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oGIx, index: 1)
+        enc.setBuffer(xHalfABuf, offset: 0, index: 2); enc.setBuffer(xScaleABuf, offset: 0, index: 3)
+        enc.setBytes(&prepD, length: MemoryLayout<PrepXP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: T, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pMoeGUBat)
+        enc.setBuffer(lb, offset: oGCodes, index: 0); enc.setBuffer(lb, offset: oGCb, index: 1)
+        enc.setBuffer(lb, offset: oGAo, index: 2); enc.setBuffer(xHalfABuf, offset: 0, index: 3)
+        enc.setBuffer(xScaleABuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
+        enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortTokBuf, offset: 0, index: 7)
+        enc.setBuffer(hMidBatBuf, offset: 0, index: 8); enc.setBytes(&moeGateP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        enc.dispatchThreadgroups(MTLSize(width: (inter + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pPrepX)
+        enc.setBuffer(normBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oUIx, index: 1)
+        enc.setBuffer(xHalfABuf, offset: 0, index: 2); enc.setBuffer(xScaleABuf, offset: 0, index: 3)
+        enc.setBytes(&prepD, length: MemoryLayout<PrepXP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: T, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pMoeGUBat)
+        enc.setBuffer(lb, offset: oUCodes, index: 0); enc.setBuffer(lb, offset: oUCb, index: 1)
+        enc.setBuffer(lb, offset: oUAo, index: 2); enc.setBuffer(xHalfABuf, offset: 0, index: 3)
+        enc.setBuffer(xScaleABuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
+        enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortTokBuf, offset: 0, index: 7)
+        enc.setBuffer(hMidBatBuf, offset: 0, index: 8); enc.setBytes(&moeUpP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        enc.dispatchThreadgroups(MTLSize(width: (inter + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        // 8) Prescale hMidBatBuf per slot -> 12.5 KB SRAM BM=32 BN=32 depth=1 Down_proj -> Deterministic Scatter-Add
+        enc.setComputePipelineState(pPrepXDn)
+        enc.setBuffer(hMidBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oDnIx, index: 1)
+        enc.setBuffer(sortExpBuf, offset: 0, index: 2); enc.setBuffer(hMidHalfBuf, offset: 0, index: 3)
+        enc.setBuffer(hMidScaleBuf, offset: 0, index: 4); enc.setBytes(&prepDn, length: MemoryLayout<PrepXP>.stride, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: T * topK, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pMoeDnBat)
+        enc.setBuffer(lb, offset: oDnCodes, index: 0); enc.setBuffer(lb, offset: oDnCb, index: 1)
+        enc.setBuffer(lb, offset: oDnAo, index: 2); enc.setBuffer(hMidHalfBuf, offset: 0, index: 3)
+        enc.setBuffer(hMidScaleBuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
+        enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortWtBuf, offset: 0, index: 7)
+        enc.setBuffer(dnOutBatBuf, offset: 0, index: 8); enc.setBytes(&moeDnP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        enc.dispatchThreadgroups(MTLSize(width: (d + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pScatterBat)
+        enc.setBuffer(dnOutBatBuf, offset: 0, index: 0); enc.setBuffer(tok2SlotBuf, offset: 0, index: 1)
+        enc.setBuffer(hiddenBatBuf, offset: 0, index: 2); enc.setBytes(&moeDnP, length: MemoryLayout<MoeBmP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: (d + 255)/256, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    if runLastLM {
+        let lastOff = (T - 1) * d * 4
+        enc.setComputePipelineState(pNorm)
+        enc.setBuffer(hiddenBatBuf, offset: lastOff, index: 0); enc.setBuffer(fnormBuf, offset: 0, index: 1)
+        enc.setBuffer(normBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        var lp = LmP(vocab: UInt32(V), d: UInt32(d), pad0: 0, pad1: 0)
+        enc.setComputePipelineState(pLM)
+        enc.setBuffer(normBuf, offset: 0, index: 0); enc.setBuffer(lmQBuf, offset: 0, index: 1)
+        enc.setBuffer(lmScBuf, offset: 0, index: 2); enc.setBuffer(logitsBuf, offset: 0, index: 3)
+        enc.setBytes(&lp, length: MemoryLayout<LmP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: (V+7)/8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+    return ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
+}
+
 func argmaxLogits() -> Int {
     let p = logitsBuf.contents().assumingMemoryBound(to: Float.self)
     var bestI = 0, bestV = p[0]
@@ -1115,7 +1943,6 @@ func sampleNextToken(seen: [UInt8], t: Float, p: Float, kVal: Int, pp: Float, gr
     return pairs[keep - 1].id
 }
 
-// Unified Tokenizer Entry Point (Real BPE if loaded, fallback greedy longest-prefix)
 var byFirst: [UInt8: [(bytes: [UInt8], id: Int)]] = [:]
 func encodeText(_ text: String) -> [Int] {
     if let bpe = bpeTokenizer { return bpe.encode(text, allowSpecial: false) }
@@ -1156,12 +1983,28 @@ let IM_END   = 151645
 let EOS_ID   = 151643
 let NL_TOKS  = encodeText("\n")
 
-func prefillTokens(_ toks: [Int], pos: inout Int, runLastLM: Bool) -> Double {
+func prefillTokens(_ toks: [Int], pos: inout Int, runLastLM: Bool, chunkOverride: Int? = nil) -> Double {
     let t0 = CFAbsoluteTimeGetCurrent()
-    for (idx, t) in toks.enumerated() {
-        if pos >= maxSeq - 2 { break }
-        _ = stepToken(tokId: t, pos: pos, runLM: runLastLM && (idx == toks.count - 1))
-        pos += 1
+    let maxAllowed = max(0, maxSeq - 2 - pos)
+    let nTot = min(toks.count, maxAllowed)
+    if nTot == 0 { return 0.0 }
+    let chunkLim = chunkOverride ?? prefillChunkSize
+
+    var idx = 0
+    while idx < nTot {
+        let rem = nTot - idx
+        if chunkLim >= 4 && rem >= 4 {
+            let c = min(chunkLim, rem)
+            let isLast = (idx + c == nTot)
+            _ = prefillChunk(toks[idx..<(idx + c)], startPos: pos, runLastLM: runLastLM && isLast)
+            pos += c
+            idx += c
+        } else {
+            let isLast = (idx + 1 == nTot)
+            _ = stepToken(tokId: toks[idx], pos: pos, runLM: runLastLM && isLast)
+            pos += 1
+            idx += 1
+        }
     }
     return CFAbsoluteTimeGetCurrent() - t0
 }
@@ -1184,9 +2027,7 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     }
 }
 
-func writeString(_ fd: Int32, _ s: String) -> Bool {
-    return writeAll(fd, Data(s.utf8))
-}
+func writeString(_ fd: Int32, _ s: String) -> Bool { return writeAll(fd, Data(s.utf8)) }
 
 func toJSONString(_ obj: Any) -> String {
     guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
@@ -1210,10 +2051,7 @@ func readHTTPRequest(_ fd: Int32) -> (method: String, path: String, body: Data)?
 
     while true {
         let n = Darwin.read(fd, &buf, buf.count)
-        if n <= 0 {
-            if n < 0 && errno == EINTR { continue }
-            break
-        }
+        if n <= 0 { if n < 0 && errno == EINTR { continue }; break }
         raw.append(buf, count: n)
         if headerEnd == nil, let r = raw.range(of: sep) {
             headerEnd = r
@@ -1225,9 +2063,7 @@ func readHTTPRequest(_ fd: Int32) -> (method: String, path: String, body: Data)?
                 }
             }
         }
-        if let r = headerEnd {
-            if raw.count - r.upperBound >= contentLen { break }
-        }
+        if let r = headerEnd, raw.count - r.upperBound >= contentLen { break }
         if raw.count > 8 * 1024 * 1024 { break }
     }
 
@@ -1245,9 +2081,7 @@ func readHTTPRequest(_ fd: Int32) -> (method: String, path: String, body: Data)?
 func extractMessageContent(_ raw: Any?) -> String {
     if let s = raw as? String { return s }
     if let arr = raw as? [[String: Any]] {
-        return arr.compactMap { item in
-            (item["type"] as? String) == "text" ? (item["text"] as? String) : nil
-        }.joined()
+        return arr.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined()
     }
     return ""
 }
@@ -1290,7 +2124,7 @@ func runServer() -> Never {
 
     let tokStr = bpeTokenizer != nil ? "Exact BPE (\(bpeTokenizer!.vocabCount) vocab, \(bpeTokenizer!.mergeCount) merges)" : "Greedy Vocab Fallback"
     print("OpenAI Server READY -> http://\(serveHost):\(servePort)/v1/chat/completions")
-    print("Model ID: \(modelName) | Tokenizer: \(tokStr) | KV Prefix Cache: ON (\(maxSeq) tok)")
+    print("Model ID: \(modelName) | Tokenizer: \(tokStr) | Prefill Chunk: \(prefillChunkSize) | KV Prefix Cache: ON (\(maxSeq) tok)")
     fflush(stdout)
 
     var cachedTokens: [Int] = []
@@ -1315,17 +2149,15 @@ func runServer() -> Never {
             continue
         }
         if req.method == "GET" && (pathNoQuery == "/health" || pathNoQuery == "/") {
-            sendJSON(cfd, obj: ["status": "ok", "model": modelName, "ctx": maxSeq, "bpe": bpeTokenizer != nil])
+            sendJSON(cfd, obj: ["status": "ok", "model": modelName, "ctx": maxSeq, "bpe": bpeTokenizer != nil, "prefill_chunk": prefillChunkSize])
             continue
         }
         if req.method == "GET" && pathNoQuery == "/v1/models" {
             sendJSON(cfd, obj: [
                 "object": "list",
                 "data": [[
-                    "id": modelName,
-                    "object": "model",
-                    "created": Int(Date().timeIntervalSince1970),
-                    "owned_by": "tilelut"
+                    "id": modelName, "object": "model",
+                    "created": Int(Date().timeIntervalSince1970), "owned_by": "tilelut"
                 ]]
             ])
             continue
@@ -1354,11 +2186,8 @@ func runServer() -> Never {
         else if let arr = bodyObj["stop"] as? [String] { stopSeqs = arr.filter { !$0.isEmpty } }
 
         var promptIds = buildChatMLTokens(messages)
-        if promptIds.count > maxSeq - 8 {
-            promptIds = Array(promptIds.suffix(maxSeq - 8))
-        }
+        if promptIds.count > maxSeq - 8 { promptIds = Array(promptIds.suffix(maxSeq - 8)) }
 
-        // Longest Common Prefix reuse against KV cache (always re-runs at least final token for logits)
         var common = 0
         let maxCommon = min(cachedTokens.count, max(0, promptIds.count - 1))
         while common < maxCommon && cachedTokens[common] == promptIds[common] { common += 1 }
@@ -1396,9 +2225,7 @@ func runServer() -> Never {
 
         for step in 0..<reqMaxToks {
             if !clientAlive { break }
-            if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START {
-                finishReason = "stop"; break
-            }
+            if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START { finishReason = "stop"; break }
             seen[nextTok] = 1
             genN += 1
 
@@ -1447,10 +2274,8 @@ func runServer() -> Never {
 
         let genDt = CFAbsoluteTimeGetCurrent() - tGen0
         let usageObj: [String: Any] = [
-            "prompt_tokens": promptIds.count,
-            "completion_tokens": genN,
-            "total_tokens": promptIds.count + genN,
-            "prompt_tokens_details": ["cached_tokens": common]
+            "prompt_tokens": promptIds.count, "completion_tokens": genN,
+            "total_tokens": promptIds.count + genN, "prompt_tokens_details": ["cached_tokens": common]
         ]
 
         if stream {
@@ -1472,17 +2297,14 @@ func runServer() -> Never {
         } else {
             sendJSON(cfd, obj: [
                 "id": compId, "object": "chat.completion", "created": created, "model": reqModel,
-                "choices": [[
-                    "index": 0,
-                    "message": ["role": "assistant", "content": fullText],
-                    "finish_reason": finishReason
-                ]],
+                "choices": [["index": 0, "message": ["role": "assistant", "content": fullText], "finish_reason": finishReason]],
                 "usage": usageObj
             ])
         }
 
-        print(String(format: "[POST /v1/chat/completions] stream=%@ | prompt=%d (cached=%d, prefill=%d in %.2fs) | gen=%d tok @ %.1f tok/s | finish=%@",
-                     stream ? "true" : "false", promptIds.count, common, toPrefill.count, pfDt, genN, Double(genN) / max(genDt, 1e-6), finishReason))
+        let pfTps = Double(toPrefill.count) / max(pfDt, 1e-6)
+        print(String(format: "[POST /v1/chat/completions] stream=%@ | prompt=%d (cached=%d, prefill=%d in %.2fs @ %.0f tok/s) | gen=%d tok @ %.1f tok/s | finish=%@",
+                     stream ? "true" : "false", promptIds.count, common, toPrefill.count, pfDt, pfTps, genN, Double(genN) / max(genDt, 1e-6), finishReason))
         fflush(stdout)
     }
 }
@@ -1498,11 +2320,10 @@ if evalStdin {
         let pToks = parts[0].split(separator: " ").compactMap { Int($0) }
         let cToks = parts[1].split(separator: " ").compactMap { Int($0) }
         if pToks.isEmpty || cToks.isEmpty { continue }
-        let nUse = min(pToks.count, maxSeq)
-        let startIdx = pToks.count - nUse
-        for i in 0..<nUse {
-            _ = stepToken(tokId: pToks[startIdx + i], pos: i, runLM: i == nUse - 1)
-        }
+        let nUse = min(pToks.count, maxSeq - 2)
+        let slice = Array(pToks[(pToks.count - nUse)...])
+        var pos = 0
+        _ = prefillTokens(slice, pos: &pos, runLastLM: true)
         let scores = cToks.map { String(format: "%.6f", lp[$0]) }.joined(separator: " ")
         print("\(scores) \(argmaxLogits())")
         fflush(stdout)
@@ -1512,24 +2333,82 @@ if evalStdin {
 
 let tokBadge = bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab"
 print("============================================================================================")
-print("Flash3b-LUT MoE Engine v4 (OpenAI Server + Exact BPE + Configurable KV) | GPU: \(dev.name)")
-print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | %@ | Load: %.0f ms",
-             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, tokBadge, loadMs))
+print("Flash3b-LUT MoE Engine v5 (Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
+print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | %@ | Chunk: %d | Load: %.0f ms",
+             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, tokBadge, prefillChunkSize, loadMs))
 print("============================================================================================")
 
-if serveMode {
-    runServer()
+func compareLogits(_ a: [Float], _ b: [Float]) -> (cos: Double, meanErr: Double, maxErr: Double, top1: Bool, top5: Int) {
+    var dotP = 0.0, nA = 0.0, nB = 0.0, sumE = 0.0, maxE = 0.0
+    for i in 0..<V {
+        let x = Double(a[i]), y = Double(b[i])
+        dotP += x * y; nA += x * x; nB += y * y
+        let e = abs(x - y); sumE += e; if e > maxE { maxE = e }
+    }
+    func topKIdx(_ arr: [Float]) -> [Int] {
+        var best: [(Int, Float)] = []
+        for i in 0..<V {
+            let v = arr[i]
+            if best.count < 5 { best.append((i, v)); best.sort { $0.1 > $1.1 } }
+            else if v > best[4].1 { best[4] = (i, v); best.sort { $0.1 > $1.1 } }
+        }
+        return best.map { $0.0 }
+    }
+    let tA = topKIdx(a), tB = topKIdx(b)
+    return (dotP / (sqrt(nA) * sqrt(nB) + 1e-12), sumE / Double(V), maxE, tA[0] == tB[0], tA.filter { tB.contains($0) }.count)
 }
+
+if benchPrefill > 0 {
+    let sampleText = """
+    In computer architecture, mixture-of-experts (MoE) language models decouple total parameter capacity from per-token compute and memory bandwidth. On Apple Silicon unified memory, single-token decode is strictly DRAM-bandwidth bound, while multi-token prompt prefill can batch matrix multiplications onto hardware matrix units by grouping tokens routed to the same expert. Write a concise summary of why expert bucketing eliminates redundant weight reads during prompt prefill.
+    """
+    var testToks = encodeText(sampleText)
+    while testToks.count < max(benchPrefill, 64) { testToks.append(contentsOf: testToks) }
+
+    // 1. Exact 64-token Parity Check: Batched AMX (T=64) vs Sequential T=1 LUT
+    let p64 = Array(testToks.prefix(64))
+    let lp = logitsBuf.contents().assumingMemoryBound(to: Float.self)
+
+    var pos1 = 0
+    let dt1_64 = prefillTokens(p64, pos: &pos1, runLastLM: true, chunkOverride: 1)
+    let logSeq = Array(UnsafeBufferPointer(start: lp, count: V))
+
+    var posB = 0
+    let dtB_64 = prefillTokens(p64, pos: &posB, runLastLM: true, chunkOverride: 64)
+    let logBat = Array(UnsafeBufferPointer(start: lp, count: V))
+
+    let par = compareLogits(logBat, logSeq)
+    print(String(format: "\n[Batched AMX (T=64) vs Sequential (T=1) Parity on 64 real tokens]:"))
+    print(String(format: "  Cosine: %.6f | MeanErr: %.5f | MaxErr: %.5f | Top-1: %@ | Top-5: %d/5",
+                 par.cos, par.meanErr, par.maxErr, par.top1 ? "PASS" : "DIFF", par.top5))
+    print(String(format: "  64-tok Prefill: T=1 %.2fs (%.1f tok/s) -> T=64 %.2fs (%.1f tok/s) [%.2fx speedup]",
+                 dt1_64, 64.0/dt1_64, dtB_64, 64.0/dtB_64, dt1_64/dtB_64))
+
+    // 2. Chunk Size Sweep on benchPrefill tokens (default 1024)
+    let pN = Array(testToks.prefix(benchPrefill))
+    print("\n[Prefill Throughput Sweep on \(benchPrefill) tokens (48L Qwen3-30B-A3B, 8.27 GB)]:")
+    var t1Sec = 0.0
+    // Warmup mmap pages before timing T=1 vs batched sweep
+    var pw0 = 0; _ = prefillTokens(Array(pN.prefix(64)), pos: &pw0, runLastLM: false, chunkOverride: 64)
+    for ch in [1, 64, 128, 256, 512] {
+        var pos = 0
+        let dt = prefillTokens(pN, pos: &pos, runLastLM: true, chunkOverride: ch)
+        if ch == 1 { t1Sec = dt }
+        let tps = Double(benchPrefill) / dt
+        print(String(format: "  chunk=%3d : %6.2fs TTFT | %6.1f tok/s | %.2fx vs T=1", ch, dt, tps, t1Sec / dt))
+    }
+    exit(0)
+}
+
+if serveMode { runServer() }
 
 if chatMode {
     let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "temp=%.2f top_p=%.2f top_k=%d pp=%.2f", temp, topP, topKVal, presencePenalty)
     print("Interactive Chat READY [\(modeStr) | max_tokens=\(maxTokens)] — commands: /clear, /stats, /quit\n")
     var pos = 0
-
     func injectSystem() {
         if let sys = systemPrompt, !sys.isEmpty {
-            let sysToks = [IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS
-            _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
+            _ = prefillTokens([IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS, pos: &pos, runLastLM: false)
         }
     }
     injectSystem()
@@ -1540,19 +2419,9 @@ if chatMode {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { continue }
         if trimmed == "/quit" || trimmed == "/exit" { break }
-        if trimmed == "/clear" {
-            pos = 0; injectSystem()
-            print("[KV cache cleared — pos=\(pos)/\(maxSeq)]")
-            continue
-        }
-        if trimmed == "/stats" {
-            print("[KV: \(pos)/\(maxSeq) tokens | \(modeStr) | max_tokens=\(maxTokens)]")
-            continue
-        }
-        if pos >= maxSeq - 64 {
-            print("[KV cache nearly full (\(pos)/\(maxSeq)) — run /clear to reset]")
-            continue
-        }
+        if trimmed == "/clear" { pos = 0; injectSystem(); print("[KV cache cleared — pos=\(pos)/\(maxSeq)]"); continue }
+        if trimmed == "/stats" { print("[KV: \(pos)/\(maxSeq) tokens | \(modeStr) | max_tokens=\(maxTokens)]"); continue }
+        if pos >= maxSeq - 64 { print("[KV cache nearly full (\(pos)/\(maxSeq)) — run /clear to reset]"); continue }
 
         let turnToks = [IM_START] + encodeText("user\n" + trimmed) + [IM_END] + NL_TOKS + [IM_START] + encodeText("assistant\n")
         let pfDt = prefillTokens(turnToks, pos: &pos, runLastLM: true)
@@ -1579,8 +2448,8 @@ if chatMode {
         if !pendingUTF8.isEmpty { print(String(decoding: pendingUTF8, as: UTF8.self), terminator: ""); fflush(stdout) }
         let genDt = CFAbsoluteTimeGetCurrent() - tGen0
         _ = prefillTokens([IM_END] + NL_TOKS, pos: &pos, runLastLM: false)
-        print(String(format: "\n[prefill %d tok in %.2fs | gen %d tok @ %.1f tok/s | KV %d/%d]",
-                     turnToks.count, pfDt, genN, Double(genN) / max(genDt, 1e-6), pos, maxSeq))
+        print(String(format: "\n[prefill %d tok in %.2fs (%.0f tok/s) | gen %d tok @ %.1f tok/s | KV %d/%d]",
+                     turnToks.count, pfDt, Double(turnToks.count)/max(pfDt, 1e-6), genN, Double(genN)/max(genDt, 1e-6), pos, maxSeq))
     }
     exit(0)
 }
@@ -1588,11 +2457,10 @@ if chatMode {
 if let prompt = userPrompt {
     var pos = 0
     if let sys = systemPrompt, !sys.isEmpty {
-        let sysToks = [IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS
-        _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
+        _ = prefillTokens([IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS, pos: &pos, runLastLM: false)
     }
     let pIds = [IM_START] + encodeText("user\n" + prompt) + [IM_END] + NL_TOKS + [IM_START] + encodeText("assistant\n")
-    _ = prefillTokens(pIds, pos: &pos, runLastLM: true)
+    let pfDt = prefillTokens(pIds, pos: &pos, runLastLM: true)
 
     var seen = [UInt8](repeating: 0, count: V)
     var pendingUTF8: [UInt8] = []
@@ -1616,38 +2484,23 @@ if let prompt = userPrompt {
     }
     if !pendingUTF8.isEmpty { print(String(decoding: pendingUTF8, as: UTF8.self), terminator: ""); fflush(stdout) }
     let dt = CFAbsoluteTimeGetCurrent() - tGen0
-    print(String(format: "\n\n[Generated %d tokens in %.2fs = %.1f tok/s]", genN, dt, Double(genN) / max(dt, 1e-6)))
+    print(String(format: "\n\n[Prefill %d tok in %.2fs (%.0f tok/s) | Generated %d tokens in %.2fs = %.1f tok/s]",
+                 pIds.count, pfDt, Double(pIds.count)/max(pfDt, 1e-6), genN, dt, Double(genN) / max(dt, 1e-6)))
     exit(0)
 }
 
-// Default: PyTorch Parity Check + 128-token Benchmark
+// Default: PyTorch Parity Check + 128-token Decode Benchmark
 let refTokPtr = basePtr.advanced(by: offRef).assumingMemoryBound(to: UInt32.self)
 let refLogPtr = basePtr.advanced(by: offRef + 16).assumingMemoryBound(to: Float.self)
 var refToks: [Int] = []
 for i in 0..<nRef { refToks.append(Int(refTokPtr[i])) }
 for (p, t) in refToks.enumerated() { _ = stepToken(tokId: t, pos: p, runLM: p == refToks.count - 1) }
 
-let gotPtr = logitsBuf.contents().assumingMemoryBound(to: Float.self)
-var dotProd = 0.0, nA = 0.0, nB = 0.0, sumErr = 0.0, maxErr = 0.0
-for i in 0..<V {
-    let a = Double(gotPtr[i]), b = Double(refLogPtr[i])
-    dotProd += a * b; nA += a * a; nB += b * b
-    let e = abs(a - b); sumErr += e; if e > maxErr { maxErr = e }
-}
-let cosSim = dotProd / (sqrt(nA) * sqrt(nB) + 1e-12)
-func top5(_ ptr: UnsafePointer<Float>) -> [Int] {
-    var best: [(Int, Float)] = []
-    for i in 0..<V {
-        let v = ptr[i]
-        if best.count < 5 { best.append((i, v)); best.sort { $0.1 > $1.1 } }
-        else if v > best[4].1 { best[4] = (i, v); best.sort { $0.1 > $1.1 } }
-    }
-    return best.map { $0.0 }
-}
-let gTop5 = top5(gotPtr), rTop5 = top5(refLogPtr)
-let top5Match = gTop5.filter { rTop5.contains($0) }.count
+let gotArr = Array(UnsafeBufferPointer(start: logitsBuf.contents().assumingMemoryBound(to: Float.self), count: V))
+let refArr = Array(UnsafeBufferPointer(start: refLogPtr, count: V))
+let parRef = compareLogits(gotArr, refArr)
 print(String(format: "Parity: Cosine %.6f | MeanErr %.5f | MaxErr %.5f | Top-1 %@ | Top-5 %d/5",
-             cosSim, sumErr / Double(V), maxErr, gTop5[0] == rTop5[0] ? "PASS" : "DIFF", top5Match))
+             parRef.cos, parRef.meanErr, parRef.maxErr, parRef.top1 ? "PASS" : "DIFF", parRef.top5))
 
 var wFull = 0.0, gFull = 0.0, wBlk = 0.0, gBlk = 0.0
 for s in 0..<benchTokens {
