@@ -55,7 +55,6 @@ kernel void rms_norm(
     for (uint i = tid; i < p.d; i += 256) y[i] = x[i] * inv * w[i];
 }
 
-// Single-projection Pass 1 (O_proj)
 kernel void build_lut(
     device const float* x   [[buffer(0)]],
     device const half*  ix  [[buffer(1)]],
@@ -76,7 +75,6 @@ kernel void build_lut(
     lut[c * 512 + cb_i * 256 + tid] = half(d);
 }
 
-// FUSED 3-projection Pass 1 (Q, K, V in ONE dispatch!)
 kernel void build_lut_3(
     device const float* x    [[buffer(0)]],
     device const half*  ix0  [[buffer(1)]], device const half* cb0 [[buffer(2)]], device half* lut0 [[buffer(3)]],
@@ -100,7 +98,6 @@ kernel void build_lut_3(
     lut[c * 512 + cb_i * 256 + tid] = half(d);
 }
 
-// FUSED 2-projection Pass 1 (Shared Gate & Up in ONE dispatch!)
 kernel void build_lut_2(
     device const float* x    [[buffer(0)]],
     device const half*  ix0  [[buffer(1)]], device const half* cb0 [[buffer(2)]], device half* lut0 [[buffer(3)]],
@@ -148,7 +145,6 @@ kernel void build_lut_moe_down(
     lut8[(slot * p.nc + c) * 512 + cb_i * 256 + tid] = half(d);
 }
 
-// FUSED Q+K+V MatVec in ONE dispatch (zero reduce! 80 TGs x 64 thr -> full M4 occupancy!)
 kernel void mv_qkv_fused(
     device const uint2* q_c  [[buffer(0)]], device const half* q_lut [[buffer(1)]], device const half* q_ao [[buffer(2)]], device float* q_out [[buffer(3)]],
     device const uint2* k_c  [[buffer(4)]], device const half* k_lut [[buffer(5)]], device const half* k_ao [[buffer(6)]], device float* k_out [[buffer(7)]],
@@ -223,7 +219,6 @@ kernel void reduce_sk(
     if (p.add_res != 0) out[r] += v; else out[r] = v;
 }
 
-// Fused QK-Norm + NeoX RoPE + KV Write (36 TGs x 128 thr)
 kernel void qknorm_rope_kv(
     device float*       q_buf   [[buffer(0)]],
     device float*       k_buf   [[buffer(1)]],
@@ -268,7 +263,6 @@ kernel void qknorm_rope_kv(
     }
 }
 
-// ZERO-BARRIER SIMD GQA Attention! (1 simdgroup = 32 lanes per head, float4 = 4 dims/lane -> 128 head_dim!)
 kernel void gqa_attn_simd(
     device const float4* q_buf4   [[buffer(0)]],
     device const half4*  k_cache4 [[buffer(1)]],
@@ -280,7 +274,7 @@ kernel void gqa_attn_simd(
 ) {
     uint h = tgid;
     uint kv_h = h / (p.n_heads / p.n_kv);
-    uint hd4 = p.hd >> 2; // 32
+    uint hd4 = p.hd >> 2;
     float4 qv = q_buf4[h * hd4 + lane];
     uint64_t kv_stride4 = uint64_t(p.n_kv) * hd4;
     uint64_t base4 = uint64_t(p.kv_layer_off) * kv_stride4 + uint64_t(kv_h) * hd4 + lane;
@@ -300,7 +294,6 @@ kernel void gqa_attn_simd(
     a_out4[h * hd4 + lane] = acc / max(l, 1e-12f);
 }
 
-// PARALLEL 16-TG ROUTER (128 experts across 16 TGs = 8 simdgroups/TG -> full M4 memory BW!)
 kernel void moe_router_logits(
     device const float4* x4     [[buffer(0)]],
     device const half4*  rw4    [[buffer(1)]],
@@ -350,7 +343,6 @@ kernel void moe_router_select(
     }
 }
 
-// 96-TG Fused 8-Expert Gate+Up+SwiGLU (64 threads/TG -> 12 x 8 = 96 TGs for full M4 occupancy!)
 kernel void moe_gate_up_swiglu_fused(
     device const uint2* g_codes [[buffer(0)]],
     device const uint2* u_codes [[buffer(1)]],
@@ -472,22 +464,57 @@ struct LmP    { var vocab: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UI
 
 let args = CommandLine.arguments
 if args.count < 2 {
-    print("Usage: flash3b_lut_moe_engine <model.f3bm> [--prompt \"...\"] [--max_tokens 80] [--bench_tokens 128]")
+    print("""
+    Usage: flash3b_lut_moe_engine <model.f3bm> [options]
+      --chat                    Interactive multi-turn ChatML REPL (/clear, /stats, /quit)
+      --prompt "..."            Single-turn prompt
+      --system "..."            Optional system prompt (used in --chat and --prompt)
+      --max_tokens 512          Max tokens generated per turn (default: 512 in --chat, 256 in --prompt)
+      --ctx 4096                KV cache capacity: 1024..16384 (default: 4096 = 393 MB, 8192 = 786 MB)
+      --temp 0.7                Sampling temperature (Qwen3-Instruct-2507 default: 0.7; 0 = greedy)
+      --top_p 0.8               Nucleus Top-P (default: 0.8)
+      --top_k 20                Top-K (default: 20)
+      --presence_penalty 1.0    Presence penalty for generated tokens (default: 1.0)
+      --greedy                  Force deterministic argmax decoding
+      --bench_tokens 128        Benchmark decode tokens when neither --chat nor --prompt is passed
+      --eval_stdin              Machine mode for eval_30b_moe_metal.py
+    """)
     exit(1)
 }
+
 let modelPath = args[1]
 var userPrompt: String? = nil
-var maxTokens = 80
+var systemPrompt: String? = nil
+var chatMode = false
+var maxTokens = -1
 var benchTokens = 128
+var maxSeq = 4096
+var temp: Float = 0.7
+var topP: Float = 0.8
+var topKVal: Int = 20
+var presencePenalty: Float = 1.0
+var useGreedy = false
 var evalStdin = false
+
 var iArg = 2
 while iArg < args.count {
-    if args[iArg] == "--prompt" && iArg + 1 < args.count { userPrompt = args[iArg + 1]; iArg += 2 }
-    else if args[iArg] == "--max_tokens" && iArg + 1 < args.count { maxTokens = Int(args[iArg + 1]) ?? 80; iArg += 2 }
-    else if args[iArg] == "--bench_tokens" && iArg + 1 < args.count { benchTokens = Int(args[iArg + 1]) ?? 128; iArg += 2 }
-    else if args[iArg] == "--eval_stdin" { evalStdin = true; iArg += 1 }
+    let flag = args[iArg]
+    if flag == "--prompt" && iArg + 1 < args.count { userPrompt = args[iArg + 1]; iArg += 2 }
+    else if flag == "--system" && iArg + 1 < args.count { systemPrompt = args[iArg + 1]; iArg += 2 }
+    else if flag == "--chat" { chatMode = true; iArg += 1 }
+    else if flag == "--max_tokens" && iArg + 1 < args.count { maxTokens = Int(args[iArg + 1]) ?? 512; iArg += 2 }
+    else if flag == "--ctx" && iArg + 1 < args.count { maxSeq = max(256, min(32768, Int(args[iArg + 1]) ?? 4096)); iArg += 2 }
+    else if flag == "--temp" && iArg + 1 < args.count { temp = Float(args[iArg + 1]) ?? 0.7; iArg += 2 }
+    else if flag == "--top_p" && iArg + 1 < args.count { topP = Float(args[iArg + 1]) ?? 0.8; iArg += 2 }
+    else if flag == "--top_k" && iArg + 1 < args.count { topKVal = max(1, Int(args[iArg + 1]) ?? 20); iArg += 2 }
+    else if flag == "--presence_penalty" && iArg + 1 < args.count { presencePenalty = Float(args[iArg + 1]) ?? 1.0; iArg += 2 }
+    else if flag == "--greedy" { useGreedy = true; iArg += 1 }
+    else if flag == "--bench_tokens" && iArg + 1 < args.count { benchTokens = Int(args[iArg + 1]) ?? 128; iArg += 2 }
+    else if flag == "--eval_stdin" { evalStdin = true; iArg += 1 }
     else { iArg += 1 }
 }
+if maxTokens < 0 { maxTokens = chatMode ? 512 : 256 }
+if evalStdin && maxSeq > 2048 { maxSeq = 2048 } // keep eval harness KV compact
 
 let tLoad0 = CFAbsoluteTimeGetCurrent()
 let fd = open(modelPath, O_RDONLY)
@@ -571,7 +598,7 @@ do {
 }
 let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
 
-let maxSeq = 1024
+let kvBytesTotal = 2 * nL * maxSeq * kvOut * 2
 let hiddenBuf = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
 let normBuf   = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
 let qBuf      = dev.makeBuffer(length: qOut * 4, options: .storageModeShared)!
@@ -618,13 +645,11 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
 
     for l in 0..<nL {
         let lb = layerBufs[l]
-        // 1) Input RMSNorm
         enc.setComputePipelineState(pNorm)
         enc.setBuffer(hiddenBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oInNorm, index: 1)
         enc.setBuffer(normBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        // 2) FUSED Q+K+V LUT Build (1 dispatch) + FUSED Q+K+V MatVec (1 dispatch)
         enc.setComputePipelineState(pBuild3)
         enc.setBuffer(normBuf, offset: 0, index: 0)
         enc.setBuffer(lb, offset: oQIx, index: 1); enc.setBuffer(lb, offset: oQCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
@@ -640,7 +665,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBytes(&qkvp, length: MemoryLayout<QkvP>.stride, index: 12)
         enc.dispatchThreadgroups(MTLSize(width: qkvTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
-        // 3) QK-Norm + RoPE + KV Cache
         var qkp = QkP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), pos: UInt32(pos),
                       ropeTheta: ropeTheta, eps: rmsEps, kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq))
         enc.setComputePipelineState(pQk)
@@ -650,7 +674,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
         enc.dispatchThreadgroups(MTLSize(width: nHeads + nKv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
 
-        // 4) ZERO-BARRIER SIMD GQA Attention (32 TGs x 32 lanes)
         var ap = AttnP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), seqLen: UInt32(pos + 1),
                        kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq), scale: 1.0 / sqrt(Float(hd)), pad: 0)
         enc.setComputePipelineState(pAttn)
@@ -659,7 +682,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: nHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-        // 5) O_proj + residual add
         enc.setComputePipelineState(pBuild)
         enc.setBuffer(attnOutBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOIx, index: 1)
         enc.setBuffer(lb, offset: oOCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
@@ -674,7 +696,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(hiddenBuf, offset: 0, index: 2); enc.setBytes(&rpO, length: MemoryLayout<RedP>.stride, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: (d+255)/256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        // 6) Post-Attention RMSNorm + PARALLEL 16-TG Router
         enc.setComputePipelineState(pNorm)
         enc.setBuffer(hiddenBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oPostNorm, index: 1)
         enc.setBuffer(normBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
@@ -690,7 +711,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(ewtsBuf, offset: 0, index: 2); enc.setBytes(&routP, length: MemoryLayout<RoutP>.stride, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-        // 7) FUSED Shared-LUT Pass 1 (Gate + Up in ONE dispatch!)
         enc.setComputePipelineState(pBuild2)
         enc.setBuffer(normBuf, offset: 0, index: 0)
         enc.setBuffer(lb, offset: oGIx, index: 1); enc.setBuffer(lb, offset: oGCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
@@ -698,7 +718,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBytes(&bpD, length: MemoryLayout<BuildP>.stride, index: 7)
         enc.dispatchThreadgroups(MTLSize(width: d/8, height: 2, depth: 2), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        // 8) 96-TG Fused 8-Expert Gate + Up + SwiGLU
         enc.setComputePipelineState(pMoeGU)
         enc.setBuffer(lb, offset: oGCodes, index: 0); enc.setBuffer(lb, offset: oUCodes, index: 1)
         enc.setBuffer(lutA, offset: 0, index: 2); enc.setBuffer(lutB, offset: 0, index: 3)
@@ -707,7 +726,6 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBytes(&gup, length: MemoryLayout<MoeGUP>.stride, index: 8)
         enc.dispatchThreadgroups(MTLSize(width: (inter+63)/64, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
-        // 9) Batched 8-Expert Down_proj + Weighted Sum Residual
         enc.setComputePipelineState(pBuildDn)
         enc.setBuffer(hMidBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oDnIx, index: 1)
         enc.setBuffer(lb, offset: oDnCb, index: 2); enc.setBuffer(eidsBuf, offset: 0, index: 3)
@@ -752,6 +770,66 @@ func argmaxLogits() -> Int {
     return bestI
 }
 
+// Qwen3-Instruct-2507 Sampler: Presence Penalty + Top-K + Temperature + Top-P
+func sampleNextToken(seen: [UInt8]) -> Int {
+    if useGreedy || temp <= 0.0 { return argmaxLogits() }
+    let lp = logitsBuf.contents().assumingMemoryBound(to: Float.self)
+    let k = max(1, min(topKVal, 256))
+    var topIds = [Int](repeating: 0, count: k)
+    var topVals = [Float](repeating: -Float.infinity, count: k)
+    var minPos = 0
+    var minVal = -Float.infinity
+    let usePP = presencePenalty > 0.0
+
+    for i in 0..<V {
+        var v = lp[i]
+        if usePP && seen[i] != 0 { v -= presencePenalty }
+        if v > minVal {
+            topIds[minPos] = i
+            topVals[minPos] = v
+            var mp = 0, mv = topVals[0]
+            for j in 1..<k { if topVals[j] < mv { mv = topVals[j]; mp = j } }
+            minPos = mp
+            minVal = mv
+        }
+    }
+
+    var pairs: [(id: Int, val: Float)] = []
+    pairs.reserveCapacity(k)
+    for j in 0..<k { pairs.append((topIds[j], topVals[j])) }
+    pairs.sort { $0.val > $1.val }
+    if k == 1 { return pairs[0].id }
+
+    let maxL = pairs[0].val
+    var probs = [Double](repeating: 0.0, count: k)
+    var sumP = 0.0
+    for j in 0..<k {
+        let p = exp(Double((pairs[j].val - maxL) / temp))
+        probs[j] = p
+        sumP += p
+    }
+    guard sumP > 0.0 else { return pairs[0].id }
+
+    var cum = 0.0
+    var keep = k
+    for j in 0..<k {
+        probs[j] /= sumP
+        cum += probs[j]
+        if cum >= Double(topP) { keep = j + 1; break }
+    }
+    var renorm = 0.0
+    for j in 0..<keep { renorm += probs[j] }
+    guard renorm > 0.0 else { return pairs[0].id }
+
+    let r = Double.random(in: 0..<renorm)
+    var acc = 0.0
+    for j in 0..<keep {
+        acc += probs[j]
+        if r <= acc { return pairs[j].id }
+    }
+    return pairs[keep - 1].id
+}
+
 var byFirst: [UInt8: [(bytes: [UInt8], id: Int)]] = [:]
 func encodeGreedy(_ text: String) -> [Int] {
     if byFirst.isEmpty {
@@ -778,7 +856,22 @@ func encodeGreedy(_ text: String) -> [Int] {
     return ids
 }
 
+let IM_START = 151644
+let IM_END   = 151645
+let EOS_ID   = 151643
+let NL_TOKS  = encodeGreedy("\n")
 
+func prefillTokens(_ toks: [Int], pos: inout Int, runLastLM: Bool) -> Double {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    for (idx, t) in toks.enumerated() {
+        if pos >= maxSeq - 2 { break }
+        _ = stepToken(tokId: t, pos: pos, runLM: runLastLM && (idx == toks.count - 1))
+        pos += 1
+    }
+    return CFAbsoluteTimeGetCurrent() - t0
+}
+
+// Machine-readable eval mode (100% compatible with eval_30b_moe_metal.py)
 if evalStdin {
     print("READY"); fflush(stdout)
     let lp = logitsBuf.contents().assumingMemoryBound(to: Float.self)
@@ -801,12 +894,107 @@ if evalStdin {
 }
 
 print("============================================================================================")
-
-print("Flash3b-LUT MoE Engine v2 (Fused QKV + Parallel Router + Zero-Barrier GQA) | GPU: \(dev.name)")
-print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | Load: %.0f ms",
-             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, loadMs))
+print("Flash3b-LUT MoE Engine v3 (Multi-Turn Chat + Configurable KV + Qwen3 Sampler) | GPU: \(dev.name)")
+print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | Load: %.0f ms",
+             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, loadMs))
 print("============================================================================================")
 
+// Interactive Multi-Turn ChatML REPL (--chat)
+if chatMode {
+    let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "temp=%.2f top_p=%.2f top_k=%d pp=%.2f", temp, topP, topKVal, presencePenalty)
+    print("Interactive Chat READY [\(modeStr) | max_tokens=\(maxTokens)] — commands: /clear, /stats, /quit\n")
+    var pos = 0
+
+    func injectSystem() {
+        if let sys = systemPrompt, !sys.isEmpty {
+            let sysToks = [IM_START] + encodeGreedy("system\n" + sys) + [IM_END] + NL_TOKS
+            _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
+        }
+    }
+    injectSystem()
+
+    while true {
+        print("\nYou> ", terminator: ""); fflush(stdout)
+        guard let line = readLine() else { print(""); break }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        if trimmed == "/quit" || trimmed == "/exit" { break }
+        if trimmed == "/clear" {
+            pos = 0
+            injectSystem()
+            print("[KV cache cleared — pos=\(pos)/\(maxSeq)]")
+            continue
+        }
+        if trimmed == "/stats" {
+            print("[KV: \(pos)/\(maxSeq) tokens | \(modeStr) | max_tokens=\(maxTokens)]")
+            continue
+        }
+        if pos >= maxSeq - 64 {
+            print("[KV cache nearly full (\(pos)/\(maxSeq)) — run /clear to reset]")
+            continue
+        }
+
+        let turnToks = [IM_START] + encodeGreedy("user\n" + trimmed) + [IM_END] + NL_TOKS + [IM_START] + encodeGreedy("assistant\n")
+        let pfDt = prefillTokens(turnToks, pos: &pos, runLastLM: true)
+
+        var seen = [UInt8](repeating: 0, count: V)
+        var nextTok = sampleNextToken(seen: seen)
+        print("\nQwen3-30B> ", terminator: ""); fflush(stdout)
+
+        let tGen0 = CFAbsoluteTimeGetCurrent()
+        var genN = 0
+        for _ in 0..<maxTokens {
+            if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START { break }
+            print(vocab[nextTok], terminator: ""); fflush(stdout)
+            seen[nextTok] = 1
+            genN += 1
+            if pos >= maxSeq - 4 { print("\n[Hit --ctx \(maxSeq) limit]"); break }
+            _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
+            pos += 1
+            nextTok = sampleNextToken(seen: seen)
+        }
+        let genDt = CFAbsoluteTimeGetCurrent() - tGen0
+        // Close assistant turn in KV cache so subsequent turns stay aligned with ChatML
+        _ = prefillTokens([IM_END] + NL_TOKS, pos: &pos, runLastLM: false)
+        print(String(format: "\n[prefill %d tok in %.2fs | gen %d tok @ %.1f tok/s | KV %d/%d]",
+                     turnToks.count, pfDt, genN, Double(genN) / max(genDt, 1e-6), pos, maxSeq))
+    }
+    exit(0)
+}
+
+// Single-turn --prompt mode
+if let prompt = userPrompt {
+    var pos = 0
+    if let sys = systemPrompt, !sys.isEmpty {
+        let sysToks = [IM_START] + encodeGreedy("system\n" + sys) + [IM_END] + NL_TOKS
+        _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
+    }
+    let pIds = [IM_START] + encodeGreedy("user\n" + prompt) + [IM_END] + NL_TOKS + [IM_START] + encodeGreedy("assistant\n")
+    _ = prefillTokens(pIds, pos: &pos, runLastLM: true)
+
+    var seen = [UInt8](repeating: 0, count: V)
+    var nextTok = sampleNextToken(seen: seen)
+    let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "T=%.1f P=%.1f K=%d PP=%.1f", temp, topP, topKVal, presencePenalty)
+    print("\n[Qwen3-30B-A3B-Instruct 2.01 b/w | \(modeStr)]: ", terminator: "")
+    fflush(stdout)
+    let tGen0 = CFAbsoluteTimeGetCurrent()
+    var genN = 0
+    for _ in 0..<maxTokens {
+        if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START { break }
+        print(vocab[nextTok], terminator: ""); fflush(stdout)
+        seen[nextTok] = 1
+        genN += 1
+        if pos >= maxSeq - 1 { break }
+        _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
+        pos += 1
+        nextTok = sampleNextToken(seen: seen)
+    }
+    let dt = CFAbsoluteTimeGetCurrent() - tGen0
+    print(String(format: "\n\n[Generated %d tokens in %.2fs = %.1f tok/s]", genN, dt, Double(genN) / max(dt, 1e-6)))
+    exit(0)
+}
+
+// Default: PyTorch Parity Check + 128-token Benchmark
 let refTokPtr = basePtr.advanced(by: offRef).assumingMemoryBound(to: UInt32.self)
 let refLogPtr = basePtr.advanced(by: offRef + 16).assumingMemoryBound(to: Float.self)
 var refToks: [Int] = []
@@ -835,44 +1023,23 @@ let top5Match = gTop5.filter { rTop5.contains($0) }.count
 print(String(format: "Parity: Cosine %.6f | MeanErr %.5f | MaxErr %.5f | Top-1 %@ | Top-5 %d/5",
              cosSim, sumErr / Double(V), maxErr, gTop5[0] == rTop5[0] ? "PASS" : "DIFF", top5Match))
 
-if let prompt = userPrompt {
-    let pIds = [151644] + encodeGreedy("user\n" + prompt) + [151645] + encodeGreedy("\n") + [151644] + encodeGreedy("assistant\n")
-    var pos = 0
-    for (idx, t) in pIds.enumerated() { _ = stepToken(tokId: t, pos: pos, runLM: idx == pIds.count - 1); pos += 1 }
-    var nextTok = argmaxLogits()
-    print("\n[Qwen3-30B-A3B-Instruct 2.01 b/w]: ", terminator: "")
-    fflush(stdout)
-    let tGen0 = CFAbsoluteTimeGetCurrent()
-    var genN = 0
-    for _ in 0..<maxTokens {
-        if nextTok == 151645 || nextTok == 151643 { break }
-        print(vocab[nextTok], terminator: ""); fflush(stdout)
-        genN += 1
-        if pos >= maxSeq - 1 { break }
-        _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
-        nextTok = argmaxLogits(); pos += 1
-    }
-    let dt = CFAbsoluteTimeGetCurrent() - tGen0
-    print(String(format: "\n\n[Generated %d tokens in %.2fs = %.1f tok/s]", genN, dt, Double(genN) / max(dt, 1e-6)))
-} else {
-    var wFull = 0.0, gFull = 0.0, wBlk = 0.0, gBlk = 0.0
-    for s in 0..<benchTokens {
-        let r1 = stepToken(tokId: (s * 97 + 13) % 50000, pos: s, runLM: true)
-        wFull += r1.wallMs; gFull += r1.gpuMs
-    }
-    for s in 0..<benchTokens {
-        let r2 = stepToken(tokId: (s * 97 + 13) % 50000, pos: s, runLM: false)
-        wBlk += r2.wallMs; gBlk += r2.gpuMs
-    }
-    wFull /= Double(benchTokens); gFull /= Double(benchTokens)
-    wBlk /= Double(benchTokens);  gBlk /= Double(benchTokens)
-    let actLinMB = Double(nL) * Double((d/32)*qOut*8 + 2*(d/32)*kvOut*8 + (qOut/32)*d*8 + 3*topK*gExpStrideU2*8) / 1e6
-    let lmMs = max(gFull - gBlk, 0.01)
-    let lmMB = Double(V * d + V * (d / 32) * 2) / 1e6
-    print(String(format: "\nFull 30.5B Decode (48L + INT8 lm_head) : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s)",
-                 wFull, 1000/wFull, gFull, 1000/gFull))
-    print(String(format: "Blocks Only (48L Shared-LUT MoE)       : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s) | %.1f GB/s",
-                 wBlk, 1000/wBlk, gBlk, 1000/gBlk, actLinMB / gBlk))
-    print(String(format: "INT8 lm_head (151936 vocab, %.1f MB) : GPU  %5.2f ms/tok (%.1f GB/s)",
-                 lmMB, lmMs, lmMB / lmMs))
+var wFull = 0.0, gFull = 0.0, wBlk = 0.0, gBlk = 0.0
+for s in 0..<benchTokens {
+    let r1 = stepToken(tokId: (s * 97 + 13) % 50000, pos: s, runLM: true)
+    wFull += r1.wallMs; gFull += r1.gpuMs
 }
+for s in 0..<benchTokens {
+    let r2 = stepToken(tokId: (s * 97 + 13) % 50000, pos: s, runLM: false)
+    wBlk += r2.wallMs; gBlk += r2.gpuMs
+}
+wFull /= Double(benchTokens); gFull /= Double(benchTokens)
+wBlk /= Double(benchTokens);  gBlk /= Double(benchTokens)
+let actLinMB = Double(nL) * Double((d/32)*qOut*8 + 2*(d/32)*kvOut*8 + (qOut/32)*d*8 + 3*topK*gExpStrideU2*8) / 1e6
+let lmMs = max(gFull - gBlk, 0.01)
+let lmMB = Double(V * d + V * (d / 32) * 2) / 1e6
+print(String(format: "\nFull 30.5B Decode (48L + INT8 lm_head) : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s)",
+             wFull, 1000/wFull, gFull, 1000/gFull))
+print(String(format: "Blocks Only (48L Shared-LUT MoE)       : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s) | %.1f GB/s",
+             wBlk, 1000/wBlk, gBlk, 1000/gBlk, actLinMB / gBlk))
+print(String(format: "INT8 lm_head (151936 vocab, %.1f MB) : GPU  %5.2f ms/tok (%.1f GB/s)",
+             lmMB, lmMs, lmMB / lmMs))

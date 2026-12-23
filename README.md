@@ -121,9 +121,11 @@ python3 lut/training/flash3b_lut_moe_stream30b.py \
 swiftc -O lut/engines/flash3b_lut_moe_engine.swift \
   -framework Metal -framework Foundation -o bin/flash3b_lut_moe_engine
 ./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --bench_tokens 128
-./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm \
+# Interactive multi-turn ChatML REPL (8K KV cache, Qwen3 Temp 0.7 / Top-P 0.8 / Top-K 20)
+./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --chat --ctx 8192
+./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --ctx 8192 \
   --prompt "Write a concise Python function using heapq to merge k sorted lists." \
-  --max_tokens 200
+  --max_tokens 256
 
 # Resumable zero-shot Metal evaluation (quick | tight | full)
 python3 lut/eval/eval_30b_moe_metal.py --preset tight \
@@ -175,7 +177,7 @@ python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25
 ## Known Limitations
 
 - **Small-model MMLU retention at 2 bits:** At `1.5B` and `3B`, `2.02 b/w` retains strong ARC-Easy/BoolQ performance and beats `MLX Q2` by `+15-19 pts`, but still lags `4-bit` (`MLX Q4`) on factual MMLU (`28.4-29.6%` vs. `54.0-61.6%`). Scaling to `7B` (`49.2%` MMLU / `59.8%` avg) and `30B-A3B MoE` (`71.0%` MMLU / `87.2%` avg preliminary) substantially closes this gap even before Stage-2 KL polish.
-- **Greedy vocab matching & single-token prefill in Swift CLIs:** The `87.2%` `Qwen3-30B-A3B` average uses `n=100`/task (`10 x 192` PPL) rather than the `n=200-250` (`20 x 192`) splits used on dense `Qwen2.5`; larger-sample runs are supported via `lut/eval/eval_30b_moe_metal.py`. Prompts passed via `--prompt` use longest-prefix vocab matching rather than a full BPE merge table, greedy `argmax` (rather than Qwen3's recommended `temp 0.7 / top-p 0.8 / top-k 20`), and token-by-token (`T=1`) prefill with a prototype context cap of `1024`/`2048`.
+- **Greedy vocab matching & single-token prefill in Swift CLIs:** The `87.2%` `Qwen3-30B-A3B` average uses `n=100`/task (`10 x 192` PPL) rather than the `n=200-250` (`20 x 192`) splits used on dense `Qwen2.5`; larger-sample runs are supported via `lut/eval/eval_30b_moe_metal.py`. Prompts passed via `--prompt`/`--chat` use longest-prefix vocab matching rather than a full BPE merge table and token-by-token (`T=1`) prefill (`flash3b_lut_moe_engine` v3 supports configurable `--ctx` up to `16384` and Qwen3 `temp 0.7 / top-p 0.8 / top-k 20 / presence_penalty 1.0` sampling; dense `.f3bl` CLIs remain greedy with a `1024`/`2048` cap).
 - **Block-projected large-model numbers:** `32B`, `70B`, and `1T` speeds measure isolated blocks rather than end-to-end trained checkpoints.
 
 ## License
