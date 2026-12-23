@@ -225,19 +225,19 @@ Expert calibration hits on `L00`: `min=3`, `med=498`, `max=1581`.
 | `v1` (initial engine) | `374 ms` (cold) | `0.999855` / `0.05301` / `0.28935` / `5/5` | `26.10` / `38.3` | `25.61` / `39.0` | `22.48` (`44.5`, `30.2 GB/s`) | `3.13` (`105.5 GB/s`) |
 | **`v2`** (Fused QKV + 16-TG Router + SIMD GQA + 96-TG Gate/Up) | **`174 ms`** (warm) | **`0.999856`** / `0.05288` / `0.28882` / `5/5` | **`21.98` / `45.5`** | **`21.50` / `46.5`** | **`18.38` (`54.4`, `37.0 GB/s`)** | **`3.11` (`106.2 GB/s`)** |
 
-*Note: `Top-1 PASS` on both versions. `v1 -> v2` delivers `+18.8%` end-to-end wall speedup with zero `.f3bm` changes.*
+*Note: `Top-1 PASS` on both versions. `v1 -> v2` delivers `+18.8%` end-to-end wall speedup with zero `.f3bm` changes. `v3` adds multi-turn ChatML `--chat`, configurable `--ctx` up to `16384` (`207 ms` load with `8,192`-token / `805 MB` KV), and Qwen3-Instruct-2507 sampling (`T=0.7`, `P=0.8`, `K=20`, `PP=1.0`), generating `256` live tokens at `42.2 tok/s` (`6.06s`).*
 
-### 4. Preliminary Zero-Shot Metal Accuracy (`eval_30b_moe_metal.py`, `n=100`/task)
+### 4. Zero-Shot Metal Accuracy (`eval_30b_moe_metal.py --preset tight`, `2,742` Questions)
 
-Sampling variance at `n=100` is roughly `±3-6%` per task; larger `--preset tight` / `full` runs are supported via the resumable harness.
+Recorded in `lut/eval/results_30b_moe.json` on `flash3b_lut_moe_engine` (`v3`, zero-copy `mmap`, `8.272 GB` `.f3bm`). *(Earlier `n=100`/task quick check: `87.2%` avg — ARC-E `99.0%`, ARC-C `93.0%`, MMLU `71.0%`, BoolQ `86.0%`.)*
 
-| Task | Accuracy (`ok/n`) | Eval Time (Metal `v2`) |
-|---|---:|---:|
-| **ARC-Easy** | **`99.0%`** (`99/100`) | `102.8s` |
-| **ARC-Challenge** | **`93.0%`** (`93/100`) | `116.9s` |
-| **MMLU** (shuffled 57-subject) | **`71.0%`** (`71/100`) | `214.2s` |
-| **BoolQ** | **`86.0%`** (`86/100`) | `289.5s` |
-| **4-Task Average** | **`87.2%`** | `723.4s` total |
+| Task | Split | Accuracy (`ok/n`) | 95% Wilson CI | Eval Time |
+|---|---|---:|---:|---:|
+| **ARC-Easy** | `500` shuffled test | **`97.20%`** (`486/500`) | `±1.48%` | `530.7s` |
+| **ARC-Challenge** | **Full `1,172` test** | **`91.13%`** (`1068/1172`) | `±1.63%` | `1424.1s` |
+| **MMLU** | `570` (`10 x 57` subjects) | **`72.98%`** (`416/570`) | `±3.64%` | `1185.3s` |
+| **BoolQ** | `500` validation | **`85.40%`** (`427/500`) | `±3.10%` | `1569.3s` |
+| **4-Task Average** | **`2,742` questions** | **`86.68%`** | — | **`78.5 min`** (`4709.4s`) |
 
 ### 5. Diagnostic & Negative-Result Ablations (Dense `1.5B` / `7B` on M4 Air)
 

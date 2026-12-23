@@ -1,0 +1,32 @@
+{
+  "tight": {
+    "arc_c": {
+      "label": "ARC-Challenge",
+      "done": 1172,
+      "ok": 1068,
+      "total": 1172,
+      "elapsed_s": 1424.1
+    },
+    "arc_e": {
+      "label": "ARC-Easy",
+      "done": 500,
+      "ok": 486,
+      "total": 500,
+      "elapsed_s": 530.7
+    },
+    "mmlu": {
+      "label": "MMLU",
+      "done": 570,
+      "ok": 416,
+      "total": 570,
+      "elapsed_s": 1185.3
+    },
+    "boolq": {
+      "label": "BoolQ",
+      "done": 500,
+      "ok": 427,
+      "total": 500,
+      "elapsed_s": 1569.3
+    }
+  }
+}
