@@ -2030,7 +2030,7 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
 func writeString(_ fd: Int32, _ s: String) -> Bool { return writeAll(fd, Data(s.utf8)) }
 
 func toJSONString(_ obj: Any) -> String {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes, .sortedKeys]),
           let s = String(data: data, encoding: .utf8) else { return "{}" }
     return s
 }
@@ -2086,16 +2086,234 @@ func extractMessageContent(_ raw: Any?) -> String {
     return ""
 }
 
-func buildChatMLTokens(_ messages: [[String: Any]]) -> [Int] {
+struct ParsedToolCall {
+    let id: String
+    let name: String
+    let arguments: String
+}
+
+func parseToolCallBlock(_ rawBody: String, idPrefix: String, idx: Int) -> ParsedToolCall? {
+    var body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.hasPrefix("<tool_call>") { body = String(body.dropFirst("<tool_call>".count)) }
+    if body.hasSuffix("</tool_call>") { body = String(body.dropLast("</tool_call>".count)) }
+    body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.isEmpty { return nil }
+
+    // 1) Standard Qwen3-Instruct JSON format: {"name": "...", "arguments": {...}}
+    var jsonCand = body
+    if let b0 = body.firstIndex(of: "{"), let b1 = body.lastIndex(of: "}"), b0 <= b1 {
+        jsonCand = String(body[b0...b1])
+    }
+    if let data = jsonCand.data(using: .utf8),
+       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let name = obj["name"] as? String, !name.isEmpty {
+        let argsStr: String
+        if let s = obj["arguments"] as? String {
+            argsStr = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let aObj = obj["arguments"] {
+            argsStr = toJSONString(aObj)
+        } else {
+            argsStr = "{}"
+        }
+        return ParsedToolCall(id: "\(idPrefix)\(idx)", name: name, arguments: argsStr)
+    }
+
+    // 2) Qwen3-Coder XML format: <function=name><parameter=k>v</parameter></function>
+    if let fnRx = try? NSRegularExpression(pattern: #"<function=([^>\s]+)>([\s\S]*?)(?:</function>|$)"#),
+       let m = fnRx.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) {
+        let ns = body as NSString
+        let fnName = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let inner = ns.substring(with: m.range(at: 2))
+        var argsDict: [String: Any] = [:]
+        if let pRx = try? NSRegularExpression(pattern: #"<parameter=([^>\s]+)>([\s\S]*?)</parameter>"#) {
+            let innerNS = inner as NSString
+            for pm in pRx.matches(in: inner, range: NSRange(location: 0, length: innerNS.length)) {
+                let pk = innerNS.substring(with: pm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                var pv = innerNS.substring(with: pm.range(at: 2))
+                if pv.hasPrefix("\n") { pv.removeFirst() }
+                if pv.hasSuffix("\n") { pv.removeLast() }
+                let trimmed = pv.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let pData = trimmed.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: pData, options: [.fragmentsAllowed]) {
+                    argsDict[pk] = parsed
+                } else {
+                    argsDict[pk] = pv
+                }
+            }
+        }
+        if !fnName.isEmpty {
+            return ParsedToolCall(id: "\(idPrefix)\(idx)", name: fnName, arguments: toJSONString(argsDict))
+        }
+    }
+    return nil
+}
+
+func extractToolCallsFromText(_ text: String, idPrefix: String) -> (cleanText: String, calls: [ParsedToolCall]) {
+    var calls: [ParsedToolCall] = []
+    var clean = text
+    let patterns = [
+        #"<tool_call>([\s\S]*?)</tool_call>"#,
+        #"<function=([^>\s]+)>([\s\S]*?)</function>"#
+    ]
+    for pat in patterns {
+        guard let rx = try? NSRegularExpression(pattern: pat) else { continue }
+        let ns = clean as NSString
+        let matches = rx.matches(in: clean, range: NSRange(location: 0, length: ns.length))
+        if matches.isEmpty { continue }
+        var pieces: [String] = []
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                pieces.append(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+            }
+            let rawBlock = ns.substring(with: m.range)
+            if let parsed = parseToolCallBlock(rawBlock, idPrefix: idPrefix, idx: calls.count) {
+                calls.append(parsed)
+            } else {
+                pieces.append(rawBlock)
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length { pieces.append(ns.substring(from: cursor)) }
+        clean = pieces.joined()
+        if !calls.isEmpty { break }
+    }
+    if !calls.isEmpty { clean = clean.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return (clean, calls)
+}
+
+func partialTagSuffixLength(_ s: String) -> Int {
+    let tags = ["<tool_call>", "<function="]
+    let maxKeep = 10
+    let tail = s.count > maxKeep ? String(s.suffix(maxKeep)) : s
+    for len in stride(from: tail.count, through: 1, by: -1) {
+        let suf = String(tail.suffix(len))
+        for tag in tags {
+            if tag.hasPrefix(suf) { return len }
+        }
+    }
+    return 0
+}
+
+func buildChatMLTokens(_ messages: [[String: Any]], tools: [[String: Any]]?, toolChoice: Any?) -> [Int] {
+    var activeTools = tools ?? []
+    if let tcStr = toolChoice as? String, tcStr == "none" { activeTools = [] }
+
+    var forcedFn: String? = nil
+    var forceAny = false
+    if let tcStr = toolChoice as? String, tcStr == "required" {
+        forceAny = true
+    } else if let tcObj = toolChoice as? [String: Any],
+              let fnObj = tcObj["function"] as? [String: Any],
+              let fnName = fnObj["name"] as? String {
+        forcedFn = fnName
+    }
+
+    var toolSystemBlock = ""
+    if !activeTools.isEmpty {
+        let toolLines = activeTools.map { toJSONString($0) }.joined(separator: "\n")
+        toolSystemBlock = """
+        # Tools
+
+        You may call one or more functions to assist with the user query.
+
+        You are provided with function signatures within <tools></tools> XML tags:
+        <tools>
+        \(toolLines)
+        </tools>
+
+        For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+        <tool_call>
+        {"name": <function-name>, "arguments": <args-json-object>}
+        </tool_call>
+        """
+        if let fn = forcedFn {
+            toolSystemBlock += "\n\nYou MUST call the function \"\(fn)\" now."
+        } else if forceAny {
+            toolSystemBlock += "\n\nYou MUST call one or more of the provided functions to answer."
+        }
+    }
+
     var ids: [Int] = []
-    for msg in messages {
-        let role = (msg["role"] as? String) ?? "user"
+    var startIdx = 0
+    if let first = messages.first,
+       let role = first["role"] as? String, (role == "system" || role == "developer") {
+        var sysContent = extractMessageContent(first["content"])
+        if !toolSystemBlock.isEmpty {
+            sysContent = sysContent.isEmpty ? toolSystemBlock : (sysContent + "\n\n" + toolSystemBlock)
+        }
+        ids.append(IM_START)
+        ids.append(contentsOf: encodeText("system\n" + sysContent))
+        ids.append(IM_END)
+        ids.append(contentsOf: NL_TOKS)
+        startIdx = 1
+    } else if !toolSystemBlock.isEmpty {
+        ids.append(IM_START)
+        ids.append(contentsOf: encodeText("system\n" + toolSystemBlock))
+        ids.append(IM_END)
+        ids.append(contentsOf: NL_TOKS)
+    }
+
+    var i = startIdx
+    while i < messages.count {
+        let msg = messages[i]
+        let rawRole = (msg["role"] as? String) ?? "user"
+        let role = (rawRole == "developer") ? "system" : rawRole
+
+        if role == "tool" {
+            // Official Qwen3 ChatML groups consecutive tool responses inside one user turn
+            var respBlocks: [String] = []
+            while i < messages.count, ((messages[i]["role"] as? String) ?? "") == "tool" {
+                let c = extractMessageContent(messages[i]["content"])
+                respBlocks.append("<tool_response>\n\(c)\n</tool_response>")
+                i += 1
+            }
+            ids.append(IM_START)
+            ids.append(contentsOf: encodeText("user\n" + respBlocks.joined(separator: "\n")))
+            ids.append(IM_END)
+            ids.append(contentsOf: NL_TOKS)
+            continue
+        }
+
+        if role == "assistant" {
+            var body = extractMessageContent(msg["content"])
+            if let tcs = msg["tool_calls"] as? [[String: Any]], !tcs.isEmpty {
+                var tcBlocks: [String] = []
+                for tc in tcs {
+                    guard let fn = tc["function"] as? [String: Any],
+                          let name = fn["name"] as? String else { continue }
+                    var argsVal: Any = [String: Any]()
+                    if let argStr = fn["arguments"] as? String,
+                       let aData = argStr.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: aData) {
+                        argsVal = parsed
+                    } else if let aObj = fn["arguments"] {
+                        argsVal = aObj
+                    }
+                    let callJSON = toJSONString(["name": name, "arguments": argsVal])
+                    tcBlocks.append("<tool_call>\n\(callJSON)\n</tool_call>")
+                }
+                if !tcBlocks.isEmpty {
+                    let joined = tcBlocks.joined(separator: "\n")
+                    body = body.isEmpty ? joined : (body + "\n" + joined)
+                }
+            }
+            ids.append(IM_START)
+            ids.append(contentsOf: encodeText("assistant\n" + body))
+            ids.append(IM_END)
+            ids.append(contentsOf: NL_TOKS)
+            i += 1
+            continue
+        }
+
         let content = extractMessageContent(msg["content"])
         ids.append(IM_START)
         ids.append(contentsOf: encodeText(role + "\n" + content))
         ids.append(IM_END)
         ids.append(contentsOf: NL_TOKS)
+        i += 1
     }
+
     ids.append(IM_START)
     ids.append(contentsOf: encodeText("assistant\n"))
     return ids
@@ -2124,7 +2342,7 @@ func runServer() -> Never {
 
     let tokStr = bpeTokenizer != nil ? "Exact BPE (\(bpeTokenizer!.vocabCount) vocab, \(bpeTokenizer!.mergeCount) merges)" : "Greedy Vocab Fallback"
     print("OpenAI Server READY -> http://\(serveHost):\(servePort)/v1/chat/completions")
-    print("Model ID: \(modelName) | Tokenizer: \(tokStr) | Prefill Chunk: \(prefillChunkSize) | KV Prefix Cache: ON (\(maxSeq) tok)")
+    print("Model ID: \(modelName) | Tokenizer: \(tokStr) | Prefill Chunk: \(prefillChunkSize) | Tools: ON (JSON+XML) | KV Prefix Cache: ON (\(maxSeq) tok)")
     fflush(stdout)
 
     var cachedTokens: [Int] = []
@@ -2149,7 +2367,7 @@ func runServer() -> Never {
             continue
         }
         if req.method == "GET" && (pathNoQuery == "/health" || pathNoQuery == "/") {
-            sendJSON(cfd, obj: ["status": "ok", "model": modelName, "ctx": maxSeq, "bpe": bpeTokenizer != nil, "prefill_chunk": prefillChunkSize])
+            sendJSON(cfd, obj: ["status": "ok", "model": modelName, "ctx": maxSeq, "bpe": bpeTokenizer != nil, "prefill_chunk": prefillChunkSize, "tools": true])
             continue
         }
         if req.method == "GET" && pathNoQuery == "/v1/models" {
@@ -2181,11 +2399,14 @@ func runServer() -> Never {
         let reqTopP = (bodyObj["top_p"] as? NSNumber)?.floatValue ?? topP
         let reqTopK = (bodyObj["top_k"] as? Int) ?? topKVal
         let reqPP   = (bodyObj["presence_penalty"] as? NSNumber)?.floatValue ?? presencePenalty
+        let reqTools = bodyObj["tools"] as? [[String: Any]]
+        let reqToolChoice = bodyObj["tool_choice"]
+        let toolsActive = !(reqTools ?? []).isEmpty && ((reqToolChoice as? String) != "none")
         var stopSeqs: [String] = []
         if let s = bodyObj["stop"] as? String, !s.isEmpty { stopSeqs = [s] }
         else if let arr = bodyObj["stop"] as? [String] { stopSeqs = arr.filter { !$0.isEmpty } }
 
-        var promptIds = buildChatMLTokens(messages)
+        var promptIds = buildChatMLTokens(messages, tools: reqTools, toolChoice: reqToolChoice)
         if promptIds.count > maxSeq - 8 { promptIds = Array(promptIds.suffix(maxSeq - 8)) }
 
         var common = 0
@@ -2198,8 +2419,9 @@ func runServer() -> Never {
         cachedTokens = promptIds
 
         reqCounter += 1
-        let compId = "chatcmpl-tilelut-\(Int(Date().timeIntervalSince1970))-\(reqCounter)"
         let created = Int(Date().timeIntervalSince1970)
+        let compId = "chatcmpl-tilelut-\(created)-\(reqCounter)"
+        let callIdPrefix = "call_tilelut_\(created)_\(reqCounter)_"
 
         var seen = [UInt8](repeating: 0, count: V)
         var pendingUTF8: [UInt8] = []
@@ -2207,6 +2429,103 @@ func runServer() -> Never {
         var genN = 0
         var finishReason = "length"
         var clientAlive = true
+
+        // Streaming tool-call state machine
+        var streamBuf = ""
+        var inToolTag = false
+        var expectedCloseTag = "</tool_call>"
+        var toolBuf = ""
+        var emittedToolCalls: [ParsedToolCall] = []
+
+        func emitContentDelta(_ text: String) {
+            guard stream && clientAlive && !text.isEmpty else { return }
+            let chunk: [String: Any] = [
+                "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                "choices": [["index": 0, "delta": ["content": text], "finish_reason": NSNull()]]
+            ]
+            clientAlive = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
+        }
+
+        func emitToolCallDelta(_ tc: ParsedToolCall, idx: Int) {
+            guard stream && clientAlive else { return }
+            let chunk: [String: Any] = [
+                "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                "choices": [[
+                    "index": 0,
+                    "delta": [
+                        "tool_calls": [[
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": ["name": tc.name, "arguments": tc.arguments]
+                        ]]
+                    ],
+                    "finish_reason": NSNull()
+                ]]
+            ]
+            clientAlive = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
+        }
+
+        func processStreamPiece(_ piece: String) {
+            if !toolsActive {
+                emitContentDelta(piece)
+                return
+            }
+            streamBuf += piece
+            while !streamBuf.isEmpty && clientAlive {
+                if !inToolTag {
+                    let rTC = streamBuf.range(of: "<tool_call>")
+                    let rFN = streamBuf.range(of: "<function=")
+                    let chosen: (Range<String.Index>, String)?
+                    if let a = rTC, let b = rFN {
+                        chosen = a.lowerBound <= b.lowerBound ? (a, "</tool_call>") : (b, "</function>")
+                    } else if let a = rTC {
+                        chosen = (a, "</tool_call>")
+                    } else if let b = rFN {
+                        chosen = (b, "</function>")
+                    } else {
+                        chosen = nil
+                    }
+
+                    if let (r, closeTag) = chosen {
+                        let before = String(streamBuf[..<r.lowerBound])
+                        emitContentDelta(before)
+                        inToolTag = true
+                        expectedCloseTag = closeTag
+                        toolBuf = String(streamBuf[r.lowerBound...])
+                        streamBuf = ""
+                    } else {
+                        let hold = partialTagSuffixLength(streamBuf)
+                        let safeCount = streamBuf.count - hold
+                        if safeCount > 0 {
+                            let splitIdx = streamBuf.index(streamBuf.startIndex, offsetBy: safeCount)
+                            emitContentDelta(String(streamBuf[..<splitIdx]))
+                            streamBuf = String(streamBuf[splitIdx...])
+                        }
+                        break
+                    }
+                } else {
+                    toolBuf += streamBuf
+                    streamBuf = ""
+                    if let rClose = toolBuf.range(of: expectedCloseTag) {
+                        let fullBlock = String(toolBuf[..<rClose.upperBound])
+                        let rest = String(toolBuf[rClose.upperBound...])
+                        if let tc = parseToolCallBlock(fullBlock, idPrefix: callIdPrefix, idx: emittedToolCalls.count) {
+                            let idx = emittedToolCalls.count
+                            emittedToolCalls.append(tc)
+                            emitToolCallDelta(tc, idx: idx)
+                        } else {
+                            emitContentDelta(fullBlock)
+                        }
+                        inToolTag = false
+                        toolBuf = ""
+                        streamBuf = rest
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
 
         if stream {
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
@@ -2243,14 +2562,7 @@ func runServer() -> Never {
                     }
                     if hitStop { break }
                 }
-                if stream {
-                    let chunk: [String: Any] = [
-                        "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
-                        "choices": [["index": 0, "delta": ["content": piece], "finish_reason": NSNull()]]
-                    ]
-                    clientAlive = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
-                    if !clientAlive { break }
-                }
+                if stream { processStreamPiece(piece) }
             }
 
             if step + 1 >= reqMaxToks || pos >= maxSeq - 1 { break }
@@ -2263,12 +2575,20 @@ func runServer() -> Never {
         if !pendingUTF8.isEmpty {
             let tail = String(decoding: pendingUTF8, as: UTF8.self)
             fullText += tail
-            if stream && clientAlive && !tail.isEmpty {
-                let chunk: [String: Any] = [
-                    "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
-                    "choices": [["index": 0, "delta": ["content": tail], "finish_reason": NSNull()]]
-                ]
-                _ = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
+            if stream && clientAlive && !tail.isEmpty { processStreamPiece(tail) }
+        }
+
+        if stream && clientAlive && toolsActive {
+            if inToolTag && !toolBuf.isEmpty {
+                if let tc = parseToolCallBlock(toolBuf, idPrefix: callIdPrefix, idx: emittedToolCalls.count) {
+                    let idx = emittedToolCalls.count
+                    emittedToolCalls.append(tc)
+                    emitToolCallDelta(tc, idx: idx)
+                } else {
+                    emitContentDelta(toolBuf)
+                }
+            } else if !streamBuf.isEmpty {
+                emitContentDelta(streamBuf)
             }
         }
 
@@ -2278,7 +2598,9 @@ func runServer() -> Never {
             "total_tokens": promptIds.count + genN, "prompt_tokens_details": ["cached_tokens": common]
         ]
 
+        var nToolCalls = emittedToolCalls.count
         if stream {
+            if !emittedToolCalls.isEmpty { finishReason = "tool_calls" }
             if clientAlive {
                 let endChunk: [String: Any] = [
                     "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
@@ -2295,16 +2617,36 @@ func runServer() -> Never {
                 _ = writeString(cfd, "data: [DONE]\n\n")
             }
         } else {
+            var msgObj: [String: Any] = ["role": "assistant"]
+            if toolsActive {
+                let extracted = extractToolCallsFromText(fullText, idPrefix: callIdPrefix)
+                if !extracted.calls.isEmpty {
+                    nToolCalls = extracted.calls.count
+                    finishReason = "tool_calls"
+                    msgObj["content"] = extracted.cleanText.isEmpty ? NSNull() : extracted.cleanText
+                    msgObj["tool_calls"] = extracted.calls.map { tc -> [String: Any] in
+                        [
+                            "id": tc.id,
+                            "type": "function",
+                            "function": ["name": tc.name, "arguments": tc.arguments]
+                        ]
+                    }
+                } else {
+                    msgObj["content"] = fullText
+                }
+            } else {
+                msgObj["content"] = fullText
+            }
             sendJSON(cfd, obj: [
                 "id": compId, "object": "chat.completion", "created": created, "model": reqModel,
-                "choices": [["index": 0, "message": ["role": "assistant", "content": fullText], "finish_reason": finishReason]],
+                "choices": [["index": 0, "message": msgObj, "finish_reason": finishReason]],
                 "usage": usageObj
             ])
         }
 
         let pfTps = Double(toPrefill.count) / max(pfDt, 1e-6)
-        print(String(format: "[POST /v1/chat/completions] stream=%@ | prompt=%d (cached=%d, prefill=%d in %.2fs @ %.0f tok/s) | gen=%d tok @ %.1f tok/s | finish=%@",
-                     stream ? "true" : "false", promptIds.count, common, toPrefill.count, pfDt, pfTps, genN, Double(genN) / max(genDt, 1e-6), finishReason))
+        print(String(format: "[POST /v1/chat/completions] stream=%@ | prompt=%d (cached=%d, prefill=%d in %.2fs @ %.0f tok/s) | gen=%d tok @ %.1f tok/s | tool_calls=%d | finish=%@",
+                     stream ? "true" : "false", promptIds.count, common, toPrefill.count, pfDt, pfTps, genN, Double(genN) / max(genDt, 1e-6), nToolCalls, finishReason))
         fflush(stdout)
     }
 }
