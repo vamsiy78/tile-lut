@@ -96,7 +96,7 @@ tile-lut/
     ├── engines/                # flash3b_lut_engine.swift, v2.swift, v3.swift, flash3b_lut_moe_engine.swift
     ├── bench/                  # v1-v5 SRAM / L1 / simd_shuffle / direct-CB microbenchmarks
     ├── eval/                   # eval_30b_moe_metal.py (resumable ARC/MMLU/BoolQ Metal harness)
-    └── training/               # v3 Cholesky-U LDLQ, KL polish, 7B/30B-A3B streamers & export_f3bl.py
+    └── training/               # convert.py (unified dense/MoE CLI), Cholesky-U LDLQ, KL polish & streamers
 ```
 
 ---
@@ -109,7 +109,24 @@ tile-lut/
 ./build.sh
 ```
 
-### 2. Run `Flash3b-LUT MoE` (`Qwen3-30B-A3B-Instruct-2507`, `2.01 b/w`, `8.27 GB`)
+### 2. Convert Any Supported Hugging Face Model (`convert.py`, `2.01 b/w`)
+
+Auto-detects Dense (`.f3bl` v1/v2: Qwen2.5, Qwen3 with `q_norm`/`k_norm` & decoupled `q_out`, Llama 3, Mistral, SmolLM2) and Sparse MoE (`.f3bm`: Qwen3-MoE / `Qwen3-Coder-30B-A3B`) directly from `config.json`:
+
+```bash
+python3 -m pip install -r requirements.txt
+
+# Dense Qwen3 / Qwen2.5 / Llama 3 / Mistral -> .f3bl (F3BL v1/v2)
+python3 lut/training/convert.py Qwen/Qwen3-8B --out qwen3_8b.f3bl
+./bin/flash3b_lut_engine_v3 qwen3_8b.f3bl --bench_tokens 128
+
+# Sparse MoE (e.g. Qwen3-30B-A3B or Qwen3-Coder-30B-A3B) -> .f3bm (resumable, deletes finished shards)
+python3 lut/training/convert.py Qwen/Qwen3-Coder-30B-A3B-Instruct \
+  --out qwen3_coder_30b.f3bm --resume_dir ./coder30b_resume --delete_shards
+./bin/flash3b_lut_moe_engine qwen3_coder_30b.f3bm --serve 8080 --ctx 8192
+```
+
+### 3. Run `Flash3b-LUT MoE` (`Qwen3-30B-A3B-Instruct-2507`, `2.01 b/w`, `8.27 GB`)
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -137,7 +154,7 @@ python3 lut/eval/eval_30b_moe_metal.py --preset tight \
   --engine bin/flash3b_lut_moe_engine --model flash3b_qwen3_30b_a3b.f3bm
 ```
 
-### 3. Run Dense `Flash3b-LUT v3` (`2.01-2.02 b/w`, Zero-Multiply)
+### 4. Run Dense `Flash3b-LUT v3` (`2.01-2.02 b/w`, Zero-Multiply)
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -157,7 +174,7 @@ python3 lut/training/export_f3bl.py --ckpt qwen7b_s1.pt --out qwen7b_v32.f3bl
 ./bin/flash3b_lut_engine_v3 qwen7b_v32.f3bl --bench_tokens 128
 ```
 
-### 4. Run `Flash3b-Tile` (`0.141 b/w`)
+### 5. Run `Flash3b-Tile` (`0.141 b/w`)
 
 ```bash
 python3 tile/training/flash3b_distill_v3.py \
@@ -167,7 +184,7 @@ python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25
 ./bin/flash3b_engine_v3 smollm2_sp25.f3b --int4_lm_head --bench_tokens 128
 ```
 
-### 5. Reproduce the M4 LUT Kernel Sweep (`v1`-`v5`)
+### 6. Reproduce the M4 LUT Kernel Sweep (`v1`-`v5`)
 
 ```bash
 ./bin/flash3b_lut_bench

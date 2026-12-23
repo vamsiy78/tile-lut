@@ -8,7 +8,7 @@
 
 - **Magic:** `0x46334231` (`"F3B1"`)
 - **Header word indices (`u32`):**
-  - `[2]` `vocab_size`, `[3]` `max_seq`, `[4]` `d`, `[5]` `n_heads`, `[6]` `n_layers`, `[7]` `ff_mult` (`dense_inter = 4*d`, `sparse_inter = ff_mult*d`), `[8]` `k_basis`, `[9]` `is_sparse`, `[10]` `n_tiles`, `[11]` `n_shared`, `[12]` `k_routed`, `[13]` `bottleneck`, `[14]` `routed_scale` (`f32`), `[15..16]` `payload_bytes` (`u64`), `[17]` `ref_len`, `[18]` `eng_len`, `[19]` `has_ref_logits`.
+  - `[2]` `vocab_size`, `[3]` `max_seq`, `[4]` `d`, `[5]` `n_heads`, `[6]` `n_layers`, `[7]` `ff_mult` (`dense_inter = 4*d`, `sparse_inter = ff_mult*d`), `[8]` `k_basis`, `[9]` `is_sparse`, `[10]` `n_tiles`, `[11]` `n_shared`, `[12]` `k_routed`, `[13]` `bottleneck`, `[14]` `routed_scale` (`f32`), `[15..16]` `payload_bytes` (`u64`), `[17]` `ref_len`, `[18]` `eng_len`, `[19]` `has_ref_logits`, `[20]` `has_qk_norm` (`v2`, `0` in `v1`), `[21]` `q_out` (`v2`, defaults to `d` when `0` in `v1`).
 - **Payload layout:**
   - `wte` (`FP16`), `wpe` (`FP16`), `ln_f.weight` / `ln_f.bias` (`FP32`).
   - Optional shared `TileRouterV4` tensors (`FP32`) when `is_sparse != 0`.
@@ -28,12 +28,12 @@
 
 ## 3. `F3BL` — Zero-Multiply Residual VQ LUT (Zero-Copy `mmap`)
 
-- **Magic:** `0x4633424C` (`"F3BL"`), **Version:** `1` (`[1]`)
+- **Magic:** `0x4633424C` (`"F3BL"`), **Version:** `1` or `2` (`[1]`)
 - **Header word indices (`u32`):**
   - `[2]` `vocab_size`, `[3]` `max_seq`, `[4]` `d`, `[5]` `n_heads`, `[6]` `n_kv_heads`, `[7]` `head_dim`, `[8]` `n_layers`, `[9]` `inter`, `[10]` `v_dim` (`8` -> `2.0 b/w`, `16` -> `1.0 b/w`), `[11]` `n_cb` (`2`), `[12]` `tie_lm_head`, `[13]` `rms_eps` (`f32`), `[14]` `rope_theta` (`f32`), `[15..16]` `payload_bytes` (`u64`), `[17]` `ref_len`, `[18]` `eng_len`, `[19]` `has_ref_logits`.
 - **Payload layout:**
   - `wte_q` (`INT8`), `wte_sc` (`Group-32 FP16`), `ln_f.weight` (`FP32`), optional untied `lm_head_q` / `lm_head_sc`.
-  - Per layer: `ln1` (`FP32`), `ln2` (`FP32`), and 7 projections (`q, k, v, o, gate, up, down`).
+  - Per layer: `ln1` (`FP32`), `ln2` (`FP32`), optional `q_norm` / `k_norm` (`[head_dim]` `FP32` when `has_qk_norm != 0`), and 7 projections (`q` `[q_out, d]`, `k`, `v`, `o` `[d, q_out]`, `gate`, `up`, `down`).
   - Each projection stores:
     1. `codes4`: `[n_chunks/4][out_f]` of `uint2` (`8` bytes = `4` consecutive chunks x `2` `uint8` codebook indices).
     2. `codebooks`: `[2][256][v_dim]` `FP16`.

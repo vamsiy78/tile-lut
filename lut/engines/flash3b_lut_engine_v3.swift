@@ -345,7 +345,7 @@ kernel void lut_matvec_gateup_swiglu_l1_r1(
     ff_out[r] = (gv / (1.0f + exp(-gv))) * uv;
 }
 
-struct GQAParams { uint pos; uint d; uint kv_dim; uint n_heads; uint n_kv_heads; uint head_dim; float rope_theta; };
+struct GQAParams { uint pos; uint d; uint kv_dim; uint n_heads; uint n_kv_heads; uint head_dim; float rope_theta; uint has_qk_norm; float rms_eps; uint pad; };
 kernel void attention_gqa_rope_kv_decode(
     device const float* q_buf   [[buffer(0)]],
     device const float* k_buf   [[buffer(1)]],
@@ -353,21 +353,39 @@ kernel void attention_gqa_rope_kv_decode(
     device half*        k_cache [[buffer(3)]],
     device half*        v_cache [[buffer(4)]],
     device float*       out     [[buffer(5)]],
-    constant GQAParams& p       [[buffer(6)]],
+    device const float* q_norm  [[buffer(6)]],
+    device const float* k_norm  [[buffer(7)]],
+    constant GQAParams& p       [[buffer(8)]],
     uint h [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint group = p.n_heads / p.n_kv_heads, kvh = h / group;
     uint base_q = h * p.head_dim, base_kv = kvh * p.head_dim;
     uint chunks = p.head_dim / 32, half_d = p.head_dim / 2, half_chunks = half_d / 32;
-    float qv[4], kv[4], vv[4], acc[4];
+    float q_raw[4], k_raw[4], qv[4], kv[4], vv[4], acc[4];
+    float q_ss = 0.0f, k_ss = 0.0f;
+    for (uint c = 0; c < chunks; ++c) {
+        uint j = lane + c * 32;
+        float qx = q_buf[base_q + j], kx = k_buf[base_kv + j];
+        q_raw[c] = qx; k_raw[c] = kx;
+        q_ss += qx * qx; k_ss += kx * kx;
+    }
+    if (p.has_qk_norm != 0u) {
+        float q_inv = rsqrt(simd_sum(q_ss) / float(p.head_dim) + p.rms_eps);
+        float k_inv = rsqrt(simd_sum(k_ss) / float(p.head_dim) + p.rms_eps);
+        for (uint c = 0; c < chunks; ++c) {
+            uint j = lane + c * 32;
+            q_raw[c] = q_raw[c] * q_inv * q_norm[j];
+            k_raw[c] = k_raw[c] * k_inv * k_norm[j];
+        }
+    }
     for (uint c = 0; c < half_chunks; ++c) {
         uint j = lane + c * 32;
         float ang = float(p.pos) * pow(p.rope_theta, -float(2 * j) / float(p.head_dim));
         float cs = cos(ang), sn = sin(ang);
-        float q0 = q_buf[base_q + j], q1 = q_buf[base_q + j + half_d];
+        float q0 = q_raw[c], q1 = q_raw[c + half_chunks];
         qv[c] = q0 * cs - q1 * sn; qv[c + half_chunks] = q0 * sn + q1 * cs;
-        float k0 = k_buf[base_kv + j], k1 = k_buf[base_kv + j + half_d];
+        float k0 = k_raw[c], k1 = k_raw[c + half_chunks];
         kv[c] = k0 * cs - k1 * sn; kv[c + half_chunks] = k0 * sn + k1 * cs;
     }
     for (uint c = 0; c < chunks; ++c) { vv[c] = v_buf[base_kv + lane + c * 32]; acc[c] = 0.0f; }
@@ -399,28 +417,23 @@ kernel void attention_gqa_rope_kv_decode(
 
 struct LMHeadParams { uint vocab_size; uint d; };
 kernel void lm_head_int8_g32(
-    device const float* x      [[buffer(0)]],
-    device const char4* w_q4   [[buffer(1)]],
-    device const half*  w_sc   [[buffer(2)]],
-    device float*       logits [[buffer(3)]],
+    device const float4* x4    [[buffer(0)]],
+    device const char4*  w_q4  [[buffer(1)]],
+    device const half*   w_sc  [[buffer(2)]],
+    device float*        logits [[buffer(3)]],
     constant LMHeadParams& p   [[buffer(4)]],
     uint tgid  [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float4 sx4[1024];
     uint d4 = p.d >> 2, n_grp = p.d >> 5;
-    device const float4* x4 = (device const float4*)x;
-    for (uint i = tid; i < d4; i += 256) sx4[i] = x4[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint m = 0; m < 4; ++m) {
         uint row = tgid * 32 + sg_id * 4 + m;
         if (row < p.vocab_size) {
             device const char4* rq = w_q4 + uint64_t(row) * d4;
             device const half*  rs = w_sc + uint64_t(row) * n_grp;
             float sum = 0.0f;
-            for (uint i = lane; i < d4; i += 32) sum += dot(float4(rq[i]), sx4[i]) * float(rs[i >> 3]);
+            for (uint i = lane; i < d4; i += 32) sum += dot(float4(rq[i]) * float(rs[i >> 3]), x4[i]);
             float tot = simd_sum(sum);
             if (lane == 0) logits[row] = tot;
         }
@@ -434,12 +447,12 @@ struct LUTBuildParams { var inF: UInt32; var nChunks: UInt32; var vDim: UInt32; 
 struct LUTMatVecParams { var outF: UInt32; var nc4: UInt32; var splitK: UInt32; var epilogue: UInt32 }
 struct QKVLUTParams { var nQ: UInt32; var nKV: UInt32; var gQ: UInt32; var gKV: UInt32; var nc4: UInt32; var lutStrideHalfs: UInt32; var splitK: UInt32 }
 struct GULUTParams { var outF: UInt32; var nc4: UInt32; var lutStrideHalfs: UInt32 }
-struct GQAParams { var pos: UInt32; var d: UInt32; var kvDim: UInt32; var nHeads: UInt32; var nKvHeads: UInt32; var headDim: UInt32; var ropeTheta: Float }
+struct GQAParams { var pos: UInt32; var d: UInt32; var kvDim: UInt32; var nHeads: UInt32; var nKvHeads: UInt32; var headDim: UInt32; var ropeTheta: Float; var hasQkNorm: UInt32; var rmsEps: Float; var pad: UInt32 }
 struct LMHeadParams { var vocabSize: UInt32; var d: UInt32 }
 
 struct LUTProjOff { let codes: Int; let cb: Int; let invX: Int; let aOut: Int; let bias: Int; let outF: Int; let inF: Int }
 struct LayerLUT {
-    let ln1: Int; let ln2: Int
+    let ln1: Int; let ln2: Int; let qNorm: Int; let kNorm: Int
     let q: LUTProjOff; let k: LUTProjOff; let v: LUTProjOff; let o: LUTProjOff
     let gate: LUTProjOff; let up: LUTProjOff; let down: LUTProjOff
 }
@@ -448,6 +461,7 @@ struct LUTConfig {
     let nLayers: Int; let inter: Int; let vDim: Int; let nCb: Int; let tieLM: Bool
     let rmsEps: Float; let ropeTheta: Float; let payloadBytes: Int
     let refLen: Int; let engLen: Int; let hasRefLogits: Bool
+    let hasQkNorm: Bool; let qOut: Int
 }
 
 @inline(__always) func align64(_ n: Int) -> Int { (n + 63) & ~63 }
@@ -486,14 +500,17 @@ final class Flash3bLUTEngineV3 {
         func readU32(_ off: Int) -> UInt32 { ptr.loadUnaligned(fromByteOffset: off, as: UInt32.self) }
         guard readU32(0) == 0x4633424C else { fatalError("Not F3BL") }
         let pay = Int((UInt64(readU32(16 * 4)) << 32) | UInt64(readU32(15 * 4)))
+        let dVal = Int(readU32(4 * 4))
+        let qOutRaw = Int(readU32(21 * 4))
         let cfg = LUTConfig(
-            vocabSize: Int(readU32(2 * 4)), maxSeq: Int(readU32(3 * 4)), d: Int(readU32(4 * 4)),
+            vocabSize: Int(readU32(2 * 4)), maxSeq: Int(readU32(3 * 4)), d: dVal,
             nHeads: Int(readU32(5 * 4)), nKvHeads: Int(readU32(6 * 4)), headDim: Int(readU32(7 * 4)),
             nLayers: Int(readU32(8 * 4)), inter: Int(readU32(9 * 4)), vDim: Int(readU32(10 * 4)),
             nCb: Int(readU32(11 * 4)), tieLM: readU32(12 * 4) != 0,
             rmsEps: Float(bitPattern: readU32(13 * 4)), ropeTheta: Float(bitPattern: readU32(14 * 4)),
             payloadBytes: pay, refLen: Int(readU32(17 * 4)), engLen: Int(readU32(18 * 4)),
-            hasRefLogits: readU32(19 * 4) != 0
+            hasRefLogits: readU32(19 * 4) != 0,
+            hasQkNorm: readU32(20 * 4) != 0, qOut: qOutRaw > 0 ? qOutRaw : dVal
         )
         self.cfg = cfg
 
@@ -520,10 +537,12 @@ final class Flash3bLUTEngineV3 {
         var ls = [LayerLUT](); var lP = 0; var lB = 0
         for _ in 0..<cfg.nLayers {
             let ln1 = alloc(cfg.d * 4), ln2 = alloc(cfg.d * 4)
+            let qn = cfg.hasQkNorm ? alloc(cfg.headDim * 4) : 0
+            let kn = cfg.hasQkNorm ? alloc(cfg.headDim * 4) : 0
             ls.append(LayerLUT(
-                ln1: ln1, ln2: ln2,
-                q: allocProj(cfg.d, cfg.d, &lP, &lB), k: allocProj(kvDim, cfg.d, &lP, &lB),
-                v: allocProj(kvDim, cfg.d, &lP, &lB), o: allocProj(cfg.d, cfg.d, &lP, &lB),
+                ln1: ln1, ln2: ln2, qNorm: qn, kNorm: kn,
+                q: allocProj(cfg.qOut, cfg.d, &lP, &lB), k: allocProj(kvDim, cfg.d, &lP, &lB),
+                v: allocProj(kvDim, cfg.d, &lP, &lB), o: allocProj(cfg.d, cfg.qOut, &lP, &lB),
                 gate: allocProj(cfg.inter, cfg.d, &lP, &lB), up: allocProj(cfg.inter, cfg.d, &lP, &lB),
                 down: allocProj(cfg.d, cfg.inter, &lP, &lB)
             ))
@@ -566,11 +585,11 @@ final class Flash3bLUTEngineV3 {
 
         func mkBuf(_ bytes: Int) -> MTLBuffer { dev.makeBuffer(length: max(64, bytes), options: .storageModeShared)! }
         self.xBuf = mkBuf(cfg.d * 4); self.normBuf = mkBuf(cfg.d * 4)
-        self.qBuf = mkBuf(cfg.d * 4); self.kBuf = mkBuf(kvDim * 4); self.vBuf = mkBuf(kvDim * 4)
-        self.attnBuf = mkBuf(cfg.d * 4); self.ffBuf = mkBuf(cfg.inter * 4)
-        let lutMaxChunks = max(3 * (cfg.d / cfg.vDim), cfg.inter / cfg.vDim)
+        self.qBuf = mkBuf(cfg.qOut * 4); self.kBuf = mkBuf(kvDim * 4); self.vBuf = mkBuf(kvDim * 4)
+        self.attnBuf = mkBuf(cfg.qOut * 4); self.ffBuf = mkBuf(cfg.inter * 4)
+        let lutMaxChunks = max(3 * (cfg.d / cfg.vDim), max(cfg.qOut / cfg.vDim, cfg.inter / cfg.vDim))
         self.lutBuf = mkBuf(lutMaxChunks * 512 * 2)
-        self.partialsBuf = mkBuf(16 * max(cfg.d + 2 * kvDim, cfg.inter) * 4)
+        self.partialsBuf = mkBuf(16 * max(cfg.qOut + 2 * kvDim, cfg.inter) * 4)
         self.logitsBuf = mkBuf(cfg.vocabSize * 4)
         self.kCache = (0..<cfg.nLayers).map { _ in mkBuf(cfg.maxSeq * kvDim * 2) }
         self.vCache = (0..<cfg.nLayers).map { _ in mkBuf(cfg.maxSeq * kvDim * 2) }
@@ -630,7 +649,7 @@ final class Flash3bLUTEngineV3 {
         enc.dispatchThreadgroups(MTLSize(width: (cfg.d + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         let ncD = cfg.d / cfg.vDim, nc4D = ncD / 4
-        let gQ = (cfg.d + 127) / 128, gKV = (kvDim + 127) / 128
+        let gQ = (cfg.qOut + 127) / 128, gKV = (kvDim + 127) / 128
         let qkvGroups = gQ + 2 * gKV
         let skQKV = max(1, min(16, min(nc4D, (128 + qkvGroups - 1) / qkvGroups)))
 
@@ -640,7 +659,7 @@ final class Flash3bLUTEngineV3 {
 
             // V3 Fused Q+K+V (direct L1/L2, ~128-160 TGs!)
             encodeBuildMulti(enc, x: normBuf, p0: L.q, p1: L.k, p2: L.v, nProjs: 3)
-            var qp = QKVLUTParams(nQ: UInt32(cfg.d), nKV: UInt32(kvDim), gQ: UInt32(gQ), gKV: UInt32(gKV),
+            var qp = QKVLUTParams(nQ: UInt32(cfg.qOut), nKV: UInt32(kvDim), gQ: UInt32(gQ), gKV: UInt32(gKV),
                                   nc4: UInt32(nc4D), lutStrideHalfs: UInt32(ncD * 512), splitK: UInt32(skQKV))
             enc.setComputePipelineState(pQKV)
             enc.setBuffer(fileBuf, offset: L.q.codes, index: 0); enc.setBuffer(fileBuf, offset: L.k.codes, index: 1)
@@ -655,16 +674,18 @@ final class Flash3bLUTEngineV3 {
             enc.setBuffer(fileBuf, offset: L.v.aOut, index: 5); enc.setBuffer(fileBuf, offset: L.v.bias, index: 6)
             enc.setBuffer(qBuf, offset: 0, index: 7); enc.setBuffer(kBuf, offset: 0, index: 8); enc.setBuffer(vBuf, offset: 0, index: 9)
             enc.setBytes(&qp, length: MemoryLayout<QKVLUTParams>.stride, index: 10)
-            enc.dispatchThreadgroups(MTLSize(width: (cfg.d + 2 * kvDim + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchThreadgroups(MTLSize(width: (cfg.qOut + 2 * kvDim + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-            var gp = GQAParams(pos: UInt32(pos), d: UInt32(cfg.d), kvDim: UInt32(kvDim),
+            var gp = GQAParams(pos: UInt32(pos), d: UInt32(cfg.qOut), kvDim: UInt32(kvDim),
                                nHeads: UInt32(cfg.nHeads), nKvHeads: UInt32(cfg.nKvHeads),
-                               headDim: UInt32(cfg.headDim), ropeTheta: cfg.ropeTheta)
+                               headDim: UInt32(cfg.headDim), ropeTheta: cfg.ropeTheta,
+                               hasQkNorm: cfg.hasQkNorm ? 1 : 0, rmsEps: cfg.rmsEps, pad: 0)
             enc.setComputePipelineState(pGQA)
             enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
             enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(kCache[l], offset: 0, index: 3)
             enc.setBuffer(vCache[l], offset: 0, index: 4); enc.setBuffer(attnBuf, offset: 0, index: 5)
-            enc.setBytes(&gp, length: MemoryLayout<GQAParams>.stride, index: 6)
+            enc.setBuffer(fileBuf, offset: L.qNorm, index: 6); enc.setBuffer(fileBuf, offset: L.kNorm, index: 7)
+            enc.setBytes(&gp, length: MemoryLayout<GQAParams>.stride, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: cfg.nHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
             encodeSingleProj(enc, L.o, x: attnBuf, y: xBuf, ep: 1, useSRAM: false)
@@ -763,8 +784,8 @@ let bpw = Double(engine.linBytes * 8) / Double(engine.linParams)
 
 print("============================================================================================")
 print("Flash3b-LUT Engine v3 (Hybrid L1/L2 + 4KB SRAM + 128-TG Split-K) | GPU: \(engine.device.name)")
-print(String(format: "Model: %dL d=%d H=%d/%d inter=%d V=%d | Linear: %.2fB (%.2f b/w = %.1f MB) | File: %.1f MB | Load: %.0f ms",
-             c.nLayers, c.d, c.nHeads, c.nKvHeads, c.inter, c.vocabSize,
+print(String(format: "Model: %dL d=%d qOut=%d H=%d/%d hd=%d inter=%d V=%d%@ | Linear: %.2fB (%.2f b/w = %.1f MB) | File: %.1f MB | Load: %.0f ms",
+             c.nLayers, c.d, c.qOut, c.nHeads, c.nKvHeads, c.headDim, c.inter, c.vocabSize, c.hasQkNorm ? " QK-Norm" : "",
              Double(engine.linParams)/1e9, bpw, Double(engine.linBytes)/1e6, Double(engine.fileSize)/1e6, tLoad))
 print("============================================================================================")
 
@@ -809,3 +830,8 @@ let lmBW = Double(c.vocabSize * (c.d + (c.d / 32) * 2)) / (lmMs * 1e6)
 print(String(format: "\nFull Decode (%dL + INT8 lm_head) : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s)", c.nLayers, fW, 1000/fW, fG, 1000/fG))
 print(String(format: "Blocks Only (%dL Flash3b-LUT)    : Wall %5.2f ms/tok (%5.1f tok/s) | GPU %5.2f ms/tok (%5.1f tok/s) | %.1f GB/s", c.nLayers, bW, 1000/bW, bG, 1000/bG, effBW))
 print(String(format: "INT8 lm_head (%d vocab)      : GPU  %5.2f ms/tok (%.1f GB/s)", c.vocabSize, lmMs, lmBW))
+if let prompt = optStr("--prompt") {
+    let pIds = engine.encodeGreedy(prompt)
+    let res = engine.generate(promptIds: pIds, maxNew: maxNew, temp: 0.7, topK: 20, repPen: 1.1)
+    print(String(format: "\n[Prompt -> %.1f tok/s]: %@", 1000.0 / max(res.msPerTok, 1e-6), res.text))
+}
