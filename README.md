@@ -1,19 +1,20 @@
 # TileLUT
 
-Two standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines and matching PyTorch PTQ/distillation toolchains, built and benchmarked end-to-end on an **Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)**.
+Standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines and matching PyTorch PTQ/distillation toolchains, built and benchmarked end-to-end on an **Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)**.
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
 - **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
+- **`Flash3b-LUT MoE` (`2.01 b/w`, `.f3bm`):** Extends `Flash3b-LUT` to Sparse MoE with **shared-codebook expert routing** — one layer-wide `2x256` codebook and LUT for `gate_proj` and one for `up_proj` serve all 8 active experts in a single fused SwiGLU dispatch. Disk-streams **Qwen3-30B-A3B-Instruct-2507 (`61.04 GB` BF16 -> `8.27 GB` `.f3bm`, 0 backprop)** inside 16 GB RAM and ~27 GiB free SSD, decoding at **`45.5 tok/s` wall (`46.5` GPU)** with **`11.56 / 11.79` PPL** and **`87.2%` 4-task zero-shot avg** (`n=100`/task preliminary) at **`0.999856` cosine parity**.
 
-> **Naming note:** Originally prototyped under the working name `flash3b`; source filenames, sub-engine labels (`Flash3b-Tile` / `Flash3b-LUT`), and `.f3b`/`.f3bl` binary headers retain that prefix for compatibility.
+> **Naming note:** Originally prototyped under the working name `flash3b`; source filenames, sub-engine labels (`Flash3b-Tile` / `Flash3b-LUT` / `Flash3b-LUT MoE`), and `.f3b`/`.f3bl`/`.f3bm` binary headers retain that prefix for compatibility.
 
-> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, `Qwen2.5-1.5B`, `Qwen2.5-3B`, and `Qwen2.5-7B` parity, perplexity, accuracy, and decode numbers are measured end-to-end.
+> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, `Qwen2.5-1.5B`, `Qwen2.5-3B`, `Qwen2.5-7B`, and `Qwen3-30B-A3B-Instruct-2507` parity, perplexity, accuracy, and decode numbers are measured end-to-end.
 
 ---
 
-## Headline Results: `Flash3b-LUT v3` vs. Apple `MLX` (M4 Air, 16 GB)
+## Headline Results: `Flash3b-LUT v3` & `MoE v2` vs. Apple `MLX` (M4 Air, 16 GB)
 
-All models below were evaluated on the exact same Python `Stdlib` and `WikiText-2` raw validation splits (`20 x 192` tokens) and identical zero-shot multiple-choice splits (**ARC-Easy** `n=200`, **ARC-Challenge** `n=200`, **MMLU** 57-subject `n=250`, **BoolQ** `n=200`). `TileLUT` decode speeds are measured on **`flash3b_lut_engine_v3`** (`wall / GPU`).
+Dense `Qwen2.5` rows were evaluated on Python `Stdlib` and `WikiText-2` raw validation splits (`20 x 192` tokens) and zero-shot multiple-choice splits (**ARC-Easy** `n=200`, **ARC-Challenge** `n=200`, **MMLU** 57-subject `n=250`, **BoolQ** `n=200`). `Qwen3-30B-A3B` (`TileLUT-MoE`) reports `10 x 192` PPL on the same splits and preliminary `n=100`/task zero-shot accuracy (~3-6% sampling margin; `eval_30b_moe_metal.py --preset tight` ready). Decode speeds are measured on **`flash3b_lut_engine_v3`** / **`flash3b_lut_moe_engine`** (`wall / GPU`).
 
 | Model & Engine | File / Disk | Stdlib PPL | WT2 PPL | ARC-E | ARC-C | MMLU | BoolQ | Avg Acc | M4 Air Decode |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -26,13 +27,17 @@ All models below were evaluated on the exact same Python `Stdlib` and `WikiText-
 | **Qwen2.5-3B** `MLX Q2 (g32)` | `1,115 MB` | `294,501.54` | `74,142.81` | `26.0%` | `29.0%` | `25.2%` | `38.0%` | `29.6%` | `79.7 tok/s` |
 | **Qwen2.5-3B** **`TileLUT v3.3`** (`2.02 b/w`) | **`1,037.0 MB`** | **`12.53`** | **`20.19`** | **`63.5%`** | **`34.5%`** | **`29.6%`** | **`65.5%`** | **`48.3%`** | **`48.0 / 49.0 tok/s`** |
 | **Qwen2.5-7B** **`TileLUT v3.2`** (`2.01 b/w`, Pure S1) | **`2,804.7 MB`** | **`13.15`** | **`20.22`** | **`70.0%`** | **`42.5%`** | **`49.2%`** | **`77.5%`** | **`59.8%`** | **`23.9 / 24.1 tok/s`** |
+| **Qwen3-30B-A3B-Instruct-2507** **`TileLUT-MoE v2`** (`2.01 b/w`, Pure S1)* | **`8.27 GB`** | **`11.56`** | **`11.79`** | **`99.0%`** | **`93.0%`** | **`71.0%`** | **`86.0%`** | **`87.2%`** | **`45.5 / 46.5 tok/s`** |
 
-### Key Takeaways from the `1.5B -> 3B -> 7B` Scaling Sweep
+*Standard Q4 (~17.2-18.6 GB) overflows 16 GB unified memory into SSD swap; `TileLUT-MoE` fits with ~7.7 GB headroom. Accuracy row uses `n=100`/task (preliminary).*
+
+### Key Takeaways from the `1.5B -> 3B -> 7B -> 30B-A3B MoE` Sweep
 
 - **2-bit vector quantization vs. scalar 2-bit (`MLX Q2`):** On Qwen2.5's outlier-heavy activations, scalar `MLX Q2 (g32)` collapses to random guessing (`30.6%` on `1.5B`, `29.6%` on `3B`, `294K` Stdlib PPL). `TileLUT` beats same-size `MLX Q2 (g32)` by **+15.0 pts (`1.5B`)** and **+18.7 pts (`3B`)** while using **78 MB less disk** on `3B` (`1,037 MB` vs. `1,115 MB`).
 - **MMLU inflection point at `7B` (zero backprop):** Pure zero-backprop Stage-1 Reverse-Cholesky LDLQ (`flash3b_lut_v3_stream7b.py`, streamed layer-by-layer from a `15.23 GB` FP16 checkpoint inside `16 GB` RAM in `42.8 min`) jumps **+19.6 pts on MMLU (`29.6% -> 49.2%`)**, hits **`77.5%` on BoolQ**, and reaches **`59.8%` avg accuracy** — beating `1.5B MLX Q4` (`59.2%`) in less RAM than `1.5B FP16` (`2.80 GB` vs. `2.96 GB`) with **zero Stage-2 KL polish**.
 - **Stage-1 Pure LDLQ progression (0 gradient steps):** `1.5B`: `20.16 / 35.54` -> `3B`: `16.31 / 27.35` -> `7B`: `13.15 / 20.22` (Stdlib / WT2 PPL).
-- **Exact Metal parity:** `1.5B` (`cos 0.999999`, `5/5` Top-5, `641 ms` load), `3B` (`cos 0.999999`, `5/5` Top-5, `863 ms` load), and `7B` (`cos 1.000000`, `5/5` Top-5, `255 ms` load).
+- **Shared-codebook MoE breakthrough (`Qwen3-30B-A3B`, `48L`, `128` experts, top-8):** Because all 128 experts share the same input vector per layer, sharing one layer-wide `2x256` codebook for `gate_proj` and one for `up_proj` matched per-expert codebooks on `L00` (`1.42%` vs. `1.42%` DeltaRelMSE, `+0.01%` diff) and let Pass 1 build one LUT serving all 8 active experts. Streamed across 16 ~4 GB shards (max 2 shards on disk, deleted after each layer, `245.0m` wall total with ~3.5-4.9 MB/s typical downloads and ~106-126s/layer compute), `TileLUT-MoE` hits **`11.56 / 11.79` PPL** (`1.09%` `L47` DeltaRelMSE), **`45.5 tok/s` wall** (`54.4 tok/s` blocks-only, `3.11 ms` `INT8 lm_head` at `106.2 GB/s`), and **`87.2%` preliminary avg**.
+- **Exact Metal parity:** `1.5B` (`cos 0.999999`, `5/5` Top-5, `641 ms` load), `3B` (`cos 0.999999`, `5/5` Top-5, `863 ms` load), `7B` (`cos 1.000000`, `5/5` Top-5, `255 ms` load), and `Qwen3-30B-A3B` (`cos 0.999856`, `5/5` Top-5, `174 ms` warm load / `374 ms` v1 cold).
 
 ---
 
@@ -58,16 +63,18 @@ All models below were evaluated on the exact same Python `Stdlib` and `WikiText-
 
 ---
 
-## Key Hardware Finding: Apple M4 Hybrid L1/L2 + 4 KB SRAM Dispatch
+## Key Hardware Finding: Apple M4 Hybrid L1/L2 + 4 KB SRAM & MoE Fusion
 
 Profiling `flash3b_lut_engine_v2` against five microbenchmark topologies (`v1`-`v5`) and real `Qwen2.5-3B` layer shapes exposed both the M4's random-gather ceiling and a **`+26%` to `+38%`** end-to-end speedup shipped in **`flash3b_lut_engine_v3`**:
 
-- **Sequential coalesced DRAM peak:** `106.4-109.3 GB/s` (`char4` Group-32 INT8 `lm_head`).
+- **Sequential coalesced DRAM peak:** `106.2-109.3 GB/s` (`char4` Group-32 INT8 `lm_head`).
 - **Random SRAM / `simd_shuffle` gather roof:** `~58-71 billion` random lookups/sec (`v1`/`v2` two-pass `2x256` SRAM LUT achieves `47.4-57.9 GB/s` on `32B`/`70B` blocks; `v4` `simd_shuffle` and `v5` direct-CB sit at `17.9-34.5 GB/s`).
 - **`v2 -> v3` Hybrid Engine speedup (zero `.f3bl` changes):** `v2` starved M4's 10 GPU cores at `22-30` threadgroups with `8 KB` SRAM staging barriers. Switching small-LUT projections (`QKV`, `O`, `Gate+Up`) to **zero-barrier direct L1/L2 reads with 128-TG Split-K** and `down_proj` (large `1.4-2.4 MB` LUT) to **4 KB SRAM `TILE_C=4` + 128-TG Split-K** boosted end-to-end throughput across every scale:
   - **Qwen2.5-1.5B:** `60.4 -> 79.0 tok/s` wall (`81.7` GPU, `100.9 tok/s` blocks-only, `33.5 GB/s` LUT BW)
   - **Qwen2.5-3B:** `38.2 -> 48.0 tok/s` wall (`49.0` GPU, `57.6 tok/s` blocks-only, `40.3 GB/s` LUT BW)
   - **Qwen2.5-7B:** `23.9 tok/s` wall (`24.1` GPU, `27.7 tok/s` blocks-only, `45.4 GB/s` LUT BW)
+- **`v1 -> v2` MoE Engine speedup (zero `.f3bm` changes):** Fused Q+K+V LUT build and matvec, parallel 16-TG FP16 router, zero-barrier `float4` SIMD GQA attention, and 96-TG fused 8-expert Gate+Up+SwiGLU:
+  - **Qwen3-30B-A3B:** `38.3 -> 45.5 tok/s` wall (`39.0 -> 46.5` GPU, `44.5 -> 54.4 tok/s` blocks-only, `30.2 -> 37.0 GB/s` active LUT BW)
 
 Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -80,14 +87,15 @@ tile-lut/
 ├── build.sh                    # Compiles all Swift/Metal engines & benches into bin/
 ├── requirements.txt            # Python dependencies for training/PTQ/export
 ├── BENCHMARKS.md               # Complete M4 benchmark tables, ablations & kernel sweep
-├── FORMATS.md                  # Binary layouts for .f3b (F3B1/F3B2) and .f3bl (F3BL)
+├── FORMATS.md                  # Binary layouts for .f3b (F3B1/F3B2), .f3bl (F3BL) & .f3bm (F3BM)
 ├── tile/
 │   ├── engines/                # flash3b_engine_v2.swift, flash3b_engine_v3.swift (+ 1T bench)
 │   └── training/               # flash3b_distill_v3.py, export_f3b_v2.py, PTQ ablations
 └── lut/
-    ├── engines/                # flash3b_lut_engine.swift, v2.swift, v3.swift (hybrid L1/L2+SRAM)
+    ├── engines/                # flash3b_lut_engine.swift, v2.swift, v3.swift, flash3b_lut_moe_engine.swift
     ├── bench/                  # v1-v5 SRAM / L1 / simd_shuffle / direct-CB microbenchmarks
-    └── training/               # v3 Cholesky-U LDLQ, Mult-STE KL polish, 7B safetensors streamer & export_f3bl.py
+    ├── eval/                   # eval_30b_moe_metal.py (resumable ARC/MMLU/BoolQ Metal harness)
+    └── training/               # v3 Cholesky-U LDLQ, KL polish, 7B/30B-A3B streamers & export_f3bl.py
 ```
 
 ---
@@ -100,7 +108,29 @@ tile-lut/
 ./build.sh
 ```
 
-### 2. Run `Flash3b-LUT v3` (`2.01-2.02 b/w`, Zero-Multiply)
+### 2. Run `Flash3b-LUT MoE` (`Qwen3-30B-A3B-Instruct-2507`, `2.01 b/w`, `8.27 GB`)
+
+```bash
+python3 -m pip install -r requirements.txt
+
+# Disk-stream all 16 shards (max 2 shards on disk, resumable per layer) -> .f3bm
+python3 lut/training/flash3b_lut_moe_stream30b.py \
+  --out flash3b_qwen3_30b_a3b.f3bm --resume_dir ./qwen3_30b_resume
+
+# Compile standalone engine (if not built via ./build.sh) & run benchmark / prompt
+swiftc -O lut/engines/flash3b_lut_moe_engine.swift \
+  -framework Metal -framework Foundation -o bin/flash3b_lut_moe_engine
+./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --bench_tokens 128
+./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm \
+  --prompt "Write a concise Python function using heapq to merge k sorted lists." \
+  --max_tokens 200
+
+# Resumable zero-shot Metal evaluation (quick | tight | full)
+python3 lut/eval/eval_30b_moe_metal.py --preset tight \
+  --engine bin/flash3b_lut_moe_engine --model flash3b_qwen3_30b_a3b.f3bm
+```
+
+### 3. Run Dense `Flash3b-LUT v3` (`2.01-2.02 b/w`, Zero-Multiply)
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -120,7 +150,7 @@ python3 lut/training/export_f3bl.py --ckpt qwen7b_s1.pt --out qwen7b_v32.f3bl
 ./bin/flash3b_lut_engine_v3 qwen7b_v32.f3bl --bench_tokens 128
 ```
 
-### 3. Run `Flash3b-Tile` (`0.141 b/w`)
+### 4. Run `Flash3b-Tile` (`0.141 b/w`)
 
 ```bash
 python3 tile/training/flash3b_distill_v3.py \
@@ -130,7 +160,7 @@ python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25
 ./bin/flash3b_engine_v3 smollm2_sp25.f3b --int4_lm_head --bench_tokens 128
 ```
 
-### 4. Reproduce the M4 LUT Kernel Sweep (`v1`-`v5`)
+### 5. Reproduce the M4 LUT Kernel Sweep (`v1`-`v5`)
 
 ```bash
 ./bin/flash3b_lut_bench
@@ -144,8 +174,8 @@ python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25
 
 ## Known Limitations
 
-- **Small-model MMLU retention at 2 bits:** At `1.5B` and `3B`, `2.02 b/w` retains strong ARC-Easy/BoolQ performance and beats `MLX Q2` by `+15-19 pts`, but still lags `4-bit` (`MLX Q4`) on factual MMLU (`28.4-29.6%` vs. `54.0-61.6%`). Scaling to `7B` largely closes this gap (`49.2%` MMLU / `59.8%` avg even before Stage-2 KL polish).
-- **Greedy vocab matching & single-token prefill in Swift CLIs:** Prompts passed via `--prompt` use longest-prefix matching against the embedded vocabulary rather than a full BPE merge table, and prompt prefill runs token-by-token (`T=1`) with a prototype context cap of `1024`/`2048`.
+- **Small-model MMLU retention at 2 bits:** At `1.5B` and `3B`, `2.02 b/w` retains strong ARC-Easy/BoolQ performance and beats `MLX Q2` by `+15-19 pts`, but still lags `4-bit` (`MLX Q4`) on factual MMLU (`28.4-29.6%` vs. `54.0-61.6%`). Scaling to `7B` (`49.2%` MMLU / `59.8%` avg) and `30B-A3B MoE` (`71.0%` MMLU / `87.2%` avg preliminary) substantially closes this gap even before Stage-2 KL polish.
+- **Greedy vocab matching & single-token prefill in Swift CLIs:** The `87.2%` `Qwen3-30B-A3B` average uses `n=100`/task (`10 x 192` PPL) rather than the `n=200-250` (`20 x 192`) splits used on dense `Qwen2.5`; larger-sample runs are supported via `lut/eval/eval_30b_moe_metal.py`. Prompts passed via `--prompt` use longest-prefix vocab matching rather than a full BPE merge table, greedy `argmax` (rather than Qwen3's recommended `temp 0.7 / top-p 0.8 / top-k 20`), and token-by-token (`T=1`) prefill with a prototype context cap of `1024`/`2048`.
 - **Block-projected large-model numbers:** `32B`, `70B`, and `1T` speeds measure isolated blocks rather than end-to-end trained checkpoints.
 
 ## License

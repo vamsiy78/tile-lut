@@ -1,6 +1,6 @@
 # TileLUT Binary Formats
 
-All headers are **128 bytes**, little-endian `uint32` fields (floats stored as IEEE-754 bit patterns). Payload arrays are **64-byte aligned**. Every file places a `0x53454E54` (`"SENT"`) sentinel immediately after `payload_bytes`, followed by reference token IDs, optional FP32 reference logits for Metal-vs-PyTorch parity verification, and the UTF-8 vocabulary table.
+`F3B1`, `F3B2`, and `F3BL` headers are **128 bytes**, little-endian `uint32` fields (floats stored as IEEE-754 bit patterns), with **64-byte aligned** payload arrays and a `0x53454E54` (`"SENT"`) sentinel immediately after `payload_bytes`, followed by reference token IDs, optional FP32 reference logits for Metal-vs-PyTorch parity verification, and the UTF-8 vocabulary table. `F3BM` uses a **16 KB page-aligned** header and explicit `u64` section offsets (see Section 4).
 
 ---
 
@@ -43,3 +43,28 @@ All headers are **128 bytes**, little-endian `uint32` fields (floats stored as I
 - **Trailer & alignment:**
   - `0x53454E54` sentinel, `ref_ids`, `eng_ids`, optional `ref_logits` (`FP32`), `vocab_offs` (`vocab_size + 1` `u32`), UTF-8 `vocab_bytes`.
   - Total file size is padded to a **16 KB page boundary** for zero-copy macOS `mmap` + `MTLDevice.makeBuffer(bytesNoCopy:)`.
+
+---
+
+## 4. `F3BM` — Shared-Codebook Sparse MoE Residual VQ LUT (Zero-Copy `mmap`)
+
+- **Magic:** bytes `0..3` = `"F3BM"` (`0x4D423346` little-endian `u32`).
+- **Header size:** **16 KB (`16,384` bytes)**, zero-padded to the first macOS page boundary.
+- **Bytes `4..67` (`16 x u32`, `<16I`):**
+  - `[0]` `version` (`1`), `[1]` `n_layers` (`48`), `[2]` `d` (`2048`), `[3]` `q_out` (`4096`), `[4]` `kv_out` (`512`), `[5]` `n_heads` (`32`), `[6]` `n_kv_heads` (`4`), `[7]` `head_dim` (`128`), `[8]` `n_experts` (`128`), `[9]` `top_k` (`8`), `[10]` `moe_inter` (`768`), `[11]` `vocab_size` (`151936`), `[12]` `norm_topk_prob` (`1` / `0`), `[13]` `n_ref` (`4`), `[14..15]` reserved (`0, 0`).
+- **Bytes `68..75` (`2 x f32`, `<2f`):** `rope_theta` (`10000000.0`), `rms_norm_eps` (`1e-6`).
+- **Bytes `76..79`:** `4` bytes padding.
+- **Bytes `80..159` (`10 x u64`, `<10Q`):**
+  - `[0]` `off_emb_q`, `[1]` `off_emb_sc`, `[2]` `off_lm_q`, `[3]` `off_lm_sc`, `[4]` `off_fnorm`, `[5]` `off_vocab`, `[6]` `off_ref`, `[7]` `off_layers` (`16384`), `[8]` `layer_stride` (`158,515,200` B for Qwen3-30B-A3B, 16 KB-aligned), `[9]` `total_size` (~`8.272 GB`).
+- **Per-layer layout (64-byte aligned offsets within each `layer_stride` block):**
+  - **Norms & router:** `in_norm` (`[d]` `FP32`), `post_norm` (`[d]` `FP32`), `q_norm` (`[head_dim]` `FP32`), `k_norm` (`[head_dim]` `FP32`), `router_w` (`[n_experts, d]` `FP16`).
+  - **Attention (`q, k, v, o`, bias-free):** `codes4` (`[nc/4][out_f]` `uint2`), `codebooks` (`[2][256][8]` `FP16`), `inv_x_rms` (`[in_f]` `FP16`), `alpha_out` (`[out_f]` `FP16`).
+  - **MoE `gate` and `up` (shared codebook + `inv_x_rms` across experts):** `codes4` (`[n_experts][nc/4][moe_inter]` `uint2`), `codebooks` (`[2][256][8]` `FP16`), `inv_x_rms` (`[d]` `FP16`), `alpha_out` (`[n_experts][moe_inter]` `FP16`).
+  - **MoE `down` (per-expert codebook + `inv_x_rms`):** `codes4` (`[n_experts][nc/4][d]` `uint2`), `codebooks` (`[n_experts][2][256][8]` `FP16`), `inv_x_rms` (`[n_experts][moe_inter]` `FP16`), `alpha_out` (`[n_experts][d]` `FP16`).
+- **Global sections (each 16 KB-aligned for direct `makeBuffer(bytesNoCopy:)`):**
+  - `embed_tokens`: `INT8 [V, d]` + Group-32 `FP16 [V, d/32]` scales.
+  - `lm_head` (untied): `INT8 [V, d]` + Group-32 `FP16 [V, d/32]` scales.
+  - `final_norm`: `[d]` `FP32`.
+  - `ref`: `n_ref` `u32` token IDs followed by `V` `FP32` reference logits.
+  - `vocab`: `u32` count followed by repeated `[u16 byte_len, utf8_bytes]`.
+- **Total file alignment:** Padded to a **16 KB page boundary** (`total_size`).

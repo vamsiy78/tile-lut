@@ -196,3 +196,51 @@ Isolated GPU kernel sweep on Apple M4 (`25`-iteration mean after `5` warmups; ev
 | **Qwen2.5-3B** (`1,037.0 MB`, `699.4 MB` lin) | `v2` | `354 ms` | `1.000000` / `0.00108` / `0.00703` / `5/5` | `38.2 tok/s` (`26.19 ms`) | `38.8 tok/s` (`25.74 ms`) | `44.6 tok/s` (`31.2 GB/s`) | `3.34 ms` (`98.9 GB/s`) |
 | **Qwen2.5-3B** (`1,037.0 MB`, `699.4 MB` lin) | **`v3`** | `863 ms` | `0.999999` / `0.00244` / `0.01486` / `5/5` | **`48.0 tok/s`** (`20.83 ms`) | **`49.0 tok/s`** (`20.39 ms`) | **`57.6 tok/s`** (`40.3 GB/s`) | `3.02 ms` (`109.3 GB/s`) |
 | **Qwen2.5-7B** (`2,804.7 MB`, `1,638.0 MB` lin) | **`v3`** | **`255 ms`** | **`1.000000`** / `0.00296` / `0.01523` / `5/5` | **`23.9 tok/s`** (`41.89 ms`) | **`24.1 tok/s`** (`41.50 ms`) | **`27.7 tok/s`** (`45.4 GB/s`) | `5.41 ms` (`107.0 GB/s`) |
+
+---
+
+## 5. `TileLUT-MoE`: Qwen3-30B-A3B-Instruct-2507 (`48L`, `128` Experts, Top-8, `8.272 GB` `.f3bm`)
+
+`Qwen/Qwen3-30B-A3B-Instruct-2507` (`30.53B` total, `~3.03B` active linear + untied `lm_head`, `d=2048`, `H=32/4`, `hd=128`, `E=128`, `top-8`, `moe_inter=768`, `V=151936`, `61.04 GB` BF16; standard 4-bit MLX weights are `~17.2 GB` / `~18.8 GB` with 8K context, overflowing 16 GB RAM). Compressed to **`8.272 GB`** (`7.609 GB` across 48 `158.52 MB`-aligned layers + `0.66 GB` Group-32 INT8 `embed_tokens`/`lm_head` + norms/ref/vocab) via zero-backprop disk-streamed Reverse-Cholesky LDLQ (`flash3b_lut_moe_stream30b.py`, max 2 shards on disk, `32 x 256 = 8,192` calibration tokens across `WT2`, `Stdlib`, and `MMLU` auxiliary train).
+
+### 1. `L00` Shared-Codebook vs. Per-Expert Ablation (`test_qwen3_30b_l0.py`)
+
+Expert calibration hits on `L00`: `min=3`, `med=498`, `max=1581`.
+
+| Gate/Up Codebook Topology | `L00` `DeltaRelMSE` | Quantize Time (`g/u` only) | Metal Implication |
+|---|---:|---:|---|
+| **Shared-CB Gate/Up** (`1` `2x256` pair/layer) | **`1.42%`** | **`49.9s`** (`89.6s/layer` total) | 1 Pass-1 LUT serves all 8 active experts |
+| Per-Expert CB Gate/Up (`128` pairs/layer) | `1.42%` (`-0.01%`) | `73.8s` | 8x Pass-1 LUT overhead per layer |
+
+### 2. Full 48-Layer Streaming Build & Perplexity (`10 x 192` val tokens, 0 backprop)
+
+- **Wall build time:** `245.0 min` (largely bounded by `~3.5-4.9 MB/s` shard downloads; unblocked compute-only layers ran `~106-126s/layer`).
+- **Selected layer `DeltaRelMSE` milestones:** `L00 1.42%` (`max|h|=2.0`), `L01 3.95%` (`90.5`), `L02 2.71%` (`784.0`), `L03 1.87%` (`1168.0`), `L21 7.56%`, `L29 16.23%`, `L33 6.74%`, `L44 6.36%`, `L46 23.30%` (`1040.0`), `L47 1.09%` (`308.0`).
+- **Final 48-layer perplexity (`10 x 192`):** **Stdlib `11.56` | WT2 `11.79`** (ref prompt `'The theory of general'` top-5: `' rel'`, `'ization'`, `'ised'`, `' relativ'`, `' intelligence'`).
+
+### 3. Native Metal Engine `v1` vs. `v2` (`flash3b_lut_moe_engine.swift`, `128`-Token Decode)
+
+| Engine | Load | Parity (`Cos` / `MeanErr` / `MaxErr` / Top-5) | Full Wall (`ms` / `tok/s`) | Full GPU (`ms` / `tok/s`) | Blocks GPU (Active LUT BW) | `INT8 lm_head` (`ms`, `GB/s`) |
+|---|---:|---|---:|---:|---:|---:|
+| `v1` (initial engine) | `374 ms` (cold) | `0.999855` / `0.05301` / `0.28935` / `5/5` | `26.10` / `38.3` | `25.61` / `39.0` | `22.48` (`44.5`, `30.2 GB/s`) | `3.13` (`105.5 GB/s`) |
+| **`v2`** (Fused QKV + 16-TG Router + SIMD GQA + 96-TG Gate/Up) | **`174 ms`** (warm) | **`0.999856`** / `0.05288` / `0.28882` / `5/5` | **`21.98` / `45.5`** | **`21.50` / `46.5`** | **`18.38` (`54.4`, `37.0 GB/s`)** | **`3.11` (`106.2 GB/s`)** |
+
+*Note: `Top-1 PASS` on both versions. `v1 -> v2` delivers `+18.8%` end-to-end wall speedup with zero `.f3bm` changes.*
+
+### 4. Preliminary Zero-Shot Metal Accuracy (`eval_30b_moe_metal.py`, `n=100`/task)
+
+Sampling variance at `n=100` is roughly `±3-6%` per task; larger `--preset tight` / `full` runs are supported via the resumable harness.
+
+| Task | Accuracy (`ok/n`) | Eval Time (Metal `v2`) |
+|---|---:|---:|
+| **ARC-Easy** | **`99.0%`** (`99/100`) | `102.8s` |
+| **ARC-Challenge** | **`93.0%`** (`93/100`) | `116.9s` |
+| **MMLU** (shuffled 57-subject) | **`71.0%`** (`71/100`) | `214.2s` |
+| **BoolQ** | **`86.0%`** (`86/100`) | `289.5s` |
+| **4-Task Average** | **`87.2%`** | `723.4s` total |
+
+### 5. Diagnostic & Negative-Result Ablations (Dense `1.5B` / `7B` on M4 Air)
+
+- **Batched `SpecExec` / `AMX` microbenchmarks (`Qwen2.5-7B` shapes):** `simdgroup_half8x8` scaled `INT8 lm_head` cleanly (`B=8: 6.92 ms, 83.7 GB/s, 1.26 TF/s`; `B=16: 10.26 ms, 1.70 TF/s`; `B=32: 20.19 ms, 0.63 ms/tok, 8.58x vs. v3, 1.73 TF/s`). Batched `lut_amx` with `22 KB` `tg_cb` SRAM hit `4.96x-5.12x` per-token speedup at `B=32` (`o_proj 1.174 ms`, `gate_proj 4.070 ms`, `down_proj 3.529 ms`), though `B=8` remained occupancy-limited (`~7.6 GB/s` physical BW). Moving the `8 KB` codebook to Metal `constant` memory regressed `1.71x-2.65x` on divergent gathers (`o_proj 0.339 -> 0.899 ms`, `down_proj 1.372 -> 2.349 ms`).
+- **`TEAL` sparsity tolerance (`Qwen2.5-7B TileLUT v3.2`, `10 x 192`, dense baseline `14.30 / 19.06`):** Element-wise (`elem-1`) `50%` sparsity on `down_proj` only stayed nearly lossless (`14.34 / 19.89`), whereas `Chunk-8` (`24.52 / 26.76`), RMS-sorted `Group-32` (`41.27 / 34.01`), and `ALL 7 projs` (`41,477+ / 9,991+`) degraded severely or collapsed because horizontal `V=8` packing and whitened outlier channels conflict with block thresholding.
+- **`1.0 b/w` dense showdown (`Qwen2.5-1.5B` L14, real WT2 Hessian RelMSE):** `TileLUT V=16 + LDLQ + Beam-8` (`1.02-1.08 b/w`) scored `8.15% / 5.64% / 7.38%` (`q / gate / down`) — well below the `25.00%` i.i.d. Gaussian Shannon bound and `Fixed NanoQuant` (`U_b diag(c) V_b^T`: `47.03% / 31.19% / 49.75%`); adding block-256 Hadamard rotation (`RHT256`) gave `8.33% / 5.29% / 7.03%`. End-to-end 28-layer `Qwen2.5-1.5B` at `1.02 b/w` beat `MLX Q2` (`5,874 / 4,879`) with `Stdlib 2,451.84 / WT2 1,422.13` (`2,670.68 / 929.37` after 150-step frozen-code KL polish, `4,122.1s`), but still looped greedily — motivating the pivot to `2.01 b/w` `TileLUT-MoE` on `Qwen3-30B-A3B`.

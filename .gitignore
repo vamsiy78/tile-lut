@@ -23,3 +23,6 @@ __pycache__/
 .DS_Store
 *.swp
 .vscode/
+*.f3bm
+*.tmp
+qwen3_30b_resume/
