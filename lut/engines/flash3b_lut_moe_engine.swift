@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 
@@ -459,6 +460,247 @@ struct MoeGUP { var inter: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var
 struct MoeDnP { var outF: UInt32; var nc4: UInt32; var expStrideU2: UInt32; var pad: UInt32 }
 struct LmP    { var vocab: UInt32; var d: UInt32; var pad0: UInt32; var pad1: UInt32 }
 
+// MARK: - Byte-Level BPE Tokenizer (Exact Hugging Face tokenizer.json)
+
+final class BPETokenizer {
+    let vocabToId: [String: Int]
+    let mergeRanks: [String: Int]
+    let idToBytes: [[UInt8]]
+    let byteToStr: [String]
+    let specialTokens: [(text: String, id: Int)]
+    let regex: NSRegularExpression
+    let vocabCount: Int
+    let mergeCount: Int
+    var pieceCache: [String: [Int]] = [:]
+
+    static let defaultQwenPattern = #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+    init?(path: String, vocabSize: Int) {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let model = root["model"] as? [String: Any],
+              let rawVocab = model["vocab"] as? [String: Int],
+              let rawMerges = model["merges"] as? [Any] else {
+            return nil
+        }
+
+        // Build GPT-2 byte <-> unicode scalar bijection
+        var bs: [Int] = []
+        bs.append(contentsOf: 33...126)
+        bs.append(contentsOf: 161...172)
+        bs.append(contentsOf: 174...255)
+        var cs = bs
+        var n = 0
+        for b in 0..<256 {
+            if !bs.contains(b) {
+                bs.append(b)
+                cs.append(256 + n)
+                n += 1
+            }
+        }
+        var b2s = [String](repeating: "", count: 256)
+        var s2b: [UInt32: UInt8] = [:]
+        for idx in 0..<256 {
+            let sc = Unicode.Scalar(cs[idx])!
+            b2s[bs[idx]] = String(sc)
+            s2b[sc.value] = UInt8(bs[idx])
+        }
+        self.byteToStr = b2s
+        self.vocabToId = rawVocab
+        self.vocabCount = rawVocab.count
+
+        // Parse merges (supports both "a b" strings and ["a", "b"] arrays)
+        var ranks: [String: Int] = [:]
+        ranks.reserveCapacity(rawMerges.count)
+        for (idx, item) in rawMerges.enumerated() {
+            if let s = item as? String {
+                ranks[s] = idx
+            } else if let pair = item as? [String], pair.count == 2 {
+                ranks[pair[0] + " " + pair[1]] = idx
+            }
+        }
+        self.mergeRanks = ranks
+        self.mergeCount = ranks.count
+
+        // Build exact id -> raw UTF-8 bytes table
+        var idBytes = [[UInt8]](repeating: [], count: vocabSize)
+        for (tokStr, id) in rawVocab where id >= 0 && id < vocabSize {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(tokStr.unicodeScalars.count)
+            for sc in tokStr.unicodeScalars {
+                if let b = s2b[sc.value] {
+                    bytes.append(b)
+                } else {
+                    bytes.append(contentsOf: String(sc).utf8)
+                }
+            }
+            idBytes[id] = bytes
+        }
+
+        var specials: [(String, Int)] = []
+        if let added = root["added_tokens"] as? [[String: Any]] {
+            for item in added {
+                if let id = item["id"] as? Int, let content = item["content"] as? String {
+                    if id >= 0 && id < vocabSize {
+                        idBytes[id] = Array(content.utf8)
+                    }
+                    specials.append((content, id))
+                }
+            }
+        }
+        specials.sort { $0.0.count > $1.0.count }
+        self.specialTokens = specials
+        self.idToBytes = idBytes
+
+        // Extract pre-tokenizer regex from tokenizer.json if present
+        var pattern = BPETokenizer.defaultQwenPattern
+        if let pre = root["pre_tokenizer"] as? [String: Any] {
+            if let list = pre["pretokenizers"] as? [[String: Any]] {
+                for sub in list {
+                    if (sub["type"] as? String) == "Split",
+                       let patObj = sub["pattern"] as? [String: Any],
+                       let rx = patObj["Regex"] as? String {
+                        pattern = rx; break
+                    }
+                }
+            } else if (pre["type"] as? String) == "Split",
+                      let patObj = pre["pattern"] as? [String: Any],
+                      let rx = patObj["Regex"] as? String {
+                pattern = rx
+            }
+        }
+        guard let compiled = (try? NSRegularExpression(pattern: pattern)) ??
+                             (try? NSRegularExpression(pattern: BPETokenizer.defaultQwenPattern)) else {
+            return nil
+        }
+        self.regex = compiled
+    }
+
+    private func encodePiece(_ piece: String) -> [Int] {
+        if let hit = pieceCache[piece] { return hit }
+        var word: [String] = []
+        word.reserveCapacity(piece.utf8.count)
+        for b in piece.utf8 { word.append(byteToStr[Int(b)]) }
+
+        while word.count > 1 {
+            var bestRank = Int.max
+            var bestFirst = ""
+            var bestSecond = ""
+            for i in 0..<(word.count - 1) {
+                let key = word[i] + " " + word[i + 1]
+                if let r = mergeRanks[key], r < bestRank {
+                    bestRank = r
+                    bestFirst = word[i]
+                    bestSecond = word[i + 1]
+                }
+            }
+            if bestRank == Int.max { break }
+            var nextWord: [String] = []
+            nextWord.reserveCapacity(word.count)
+            var i = 0
+            while i < word.count {
+                if i + 1 < word.count && word[i] == bestFirst && word[i + 1] == bestSecond {
+                    nextWord.append(bestFirst + bestSecond)
+                    i += 2
+                } else {
+                    nextWord.append(word[i])
+                    i += 1
+                }
+            }
+            word = nextWord
+        }
+
+        var ids: [Int] = []
+        ids.reserveCapacity(word.count)
+        for sym in word {
+            if let id = vocabToId[sym] { ids.append(id) }
+        }
+        if pieceCache.count < 65536 { pieceCache[piece] = ids }
+        return ids
+    }
+
+    private func encodePlain(_ text: String) -> [Int] {
+        if text.isEmpty { return [] }
+        let normalized = text.precomposedStringWithCanonicalMapping
+        let ns = normalized as NSString
+        let matches = regex.matches(in: normalized, range: NSRange(location: 0, length: ns.length))
+        var out: [Int] = []
+        for m in matches {
+            let piece = ns.substring(with: m.range)
+            out.append(contentsOf: encodePiece(piece))
+        }
+        return out
+    }
+
+    func encode(_ text: String, allowSpecial: Bool = false) -> [Int] {
+        if !allowSpecial || specialTokens.isEmpty {
+            return encodePlain(text)
+        }
+        var out: [Int] = []
+        var cur = text.startIndex
+        var bufStart = cur
+        while cur < text.endIndex {
+            var matched: (String, Int)? = nil
+            for (st, id) in specialTokens {
+                if text[cur...].hasPrefix(st) {
+                    matched = (st, id); break
+                }
+            }
+            if let (st, id) = matched {
+                if bufStart < cur {
+                    out.append(contentsOf: encodePlain(String(text[bufStart..<cur])))
+                }
+                out.append(id)
+                cur = text.index(cur, offsetBy: st.count)
+                bufStart = cur
+            } else {
+                cur = text.index(after: cur)
+            }
+        }
+        if bufStart < text.endIndex {
+            out.append(contentsOf: encodePlain(String(text[bufStart..<text.endIndex])))
+        }
+        return out
+    }
+}
+
+func flushValidUTF8(_ buf: inout [UInt8]) -> String {
+    if buf.isEmpty { return "" }
+    if let s = String(bytes: buf, encoding: .utf8) {
+        buf.removeAll(keepingCapacity: true)
+        return s
+    }
+    for trim in 1...min(3, buf.count) {
+        let cut = buf.count - trim
+        if cut > 0, let s = String(bytes: buf[0..<cut], encoding: .utf8) {
+            buf = Array(buf[cut...])
+            return s
+        }
+    }
+    if buf.count >= 4 {
+        let s = String(decoding: buf, as: UTF8.self)
+        buf.removeAll(keepingCapacity: true)
+        return s
+    }
+    return ""
+}
+
+func autoFindTokenizer(modelPath: String) -> String? {
+    let fm = FileManager.default
+    let sibling = (modelPath as NSString).deletingLastPathComponent + "/tokenizer.json"
+    if fm.fileExists(atPath: sibling) { return sibling }
+    let hfBase = (NSHomeDirectory() as NSString).appendingPathComponent(".cache/huggingface/hub/models--Qwen--Qwen3-30B-A3B-Instruct-2507/snapshots")
+    if let snaps = try? fm.contentsOfDirectory(atPath: hfBase) {
+        for snap in snaps.sorted().reversed() {
+            let cand = (hfBase as NSString).appendingPathComponent(snap + "/tokenizer.json")
+            if fm.fileExists(atPath: cand) { return cand }
+        }
+    }
+    return nil
+}
+
+// MARK: - CLI Parsing
+
 @inline(__always) func align64(_ x: Int) -> Int { ((x + 63) / 64) * 64 }
 @inline(__always) func align16K(_ x: Int) -> Int { ((x + 16383) / 16384) * 16384 }
 
@@ -466,18 +708,23 @@ let args = CommandLine.arguments
 if args.count < 2 {
     print("""
     Usage: flash3b_lut_moe_engine <model.f3bm> [options]
+      --serve [port]            OpenAI-compatible HTTP server (default port: 8080, SSE + KV prefix cache)
+      --host 127.0.0.1          Bind host for --serve
+      --model_name <id>         Model ID advertised by /v1/models (default: qwen3-30b-a3b-tilelut)
+      --tokenizer <path>        Path to Hugging Face tokenizer.json (auto-discovered if cached)
       --chat                    Interactive multi-turn ChatML REPL (/clear, /stats, /quit)
       --prompt "..."            Single-turn prompt
-      --system "..."            Optional system prompt (used in --chat and --prompt)
-      --max_tokens 512          Max tokens generated per turn (default: 512 in --chat, 256 in --prompt)
-      --ctx 4096                KV cache capacity: 1024..16384 (default: 4096 = 393 MB, 8192 = 786 MB)
+      --system "..."            Optional system prompt
+      --max_tokens 512          Max tokens per turn (default: 512 in --chat/--serve, 256 in --prompt)
+      --ctx 4096                KV cache capacity: 256..32768 (default: 4096 = 403 MB, 8192 = 805 MB)
       --temp 0.7                Sampling temperature (Qwen3-Instruct-2507 default: 0.7; 0 = greedy)
       --top_p 0.8               Nucleus Top-P (default: 0.8)
       --top_k 20                Top-K (default: 20)
-      --presence_penalty 1.0    Presence penalty for generated tokens (default: 1.0)
+      --presence_penalty 1.0    Presence penalty (default: 1.0)
       --greedy                  Force deterministic argmax decoding
-      --bench_tokens 128        Benchmark decode tokens when neither --chat nor --prompt is passed
+      --bench_tokens 128        Benchmark decode tokens when no mode flag is passed
       --eval_stdin              Machine mode for eval_30b_moe_metal.py
+      --tokenize_stdin          Verify BPE token IDs line-by-line from stdin
     """)
     exit(1)
 }
@@ -485,7 +732,12 @@ if args.count < 2 {
 let modelPath = args[1]
 var userPrompt: String? = nil
 var systemPrompt: String? = nil
+var tokenizerPathArg: String? = nil
 var chatMode = false
+var serveMode = false
+var serveHost = "127.0.0.1"
+var servePort: UInt16 = 8080
+var modelName = "qwen3-30b-a3b-tilelut"
 var maxTokens = -1
 var benchTokens = 128
 var maxSeq = 4096
@@ -495,13 +747,22 @@ var topKVal: Int = 20
 var presencePenalty: Float = 1.0
 var useGreedy = false
 var evalStdin = false
+var tokenizeStdin = false
 
 var iArg = 2
 while iArg < args.count {
     let flag = args[iArg]
     if flag == "--prompt" && iArg + 1 < args.count { userPrompt = args[iArg + 1]; iArg += 2 }
     else if flag == "--system" && iArg + 1 < args.count { systemPrompt = args[iArg + 1]; iArg += 2 }
+    else if flag == "--tokenizer" && iArg + 1 < args.count { tokenizerPathArg = args[iArg + 1]; iArg += 2 }
     else if flag == "--chat" { chatMode = true; iArg += 1 }
+    else if flag == "--serve" {
+        serveMode = true
+        if iArg + 1 < args.count, let p = UInt16(args[iArg + 1]) { servePort = p; iArg += 2 }
+        else { iArg += 1 }
+    }
+    else if flag == "--host" && iArg + 1 < args.count { serveHost = args[iArg + 1]; iArg += 2 }
+    else if flag == "--model_name" && iArg + 1 < args.count { modelName = args[iArg + 1]; iArg += 2 }
     else if flag == "--max_tokens" && iArg + 1 < args.count { maxTokens = Int(args[iArg + 1]) ?? 512; iArg += 2 }
     else if flag == "--ctx" && iArg + 1 < args.count { maxSeq = max(256, min(32768, Int(args[iArg + 1]) ?? 4096)); iArg += 2 }
     else if flag == "--temp" && iArg + 1 < args.count { temp = Float(args[iArg + 1]) ?? 0.7; iArg += 2 }
@@ -511,10 +772,28 @@ while iArg < args.count {
     else if flag == "--greedy" { useGreedy = true; iArg += 1 }
     else if flag == "--bench_tokens" && iArg + 1 < args.count { benchTokens = Int(args[iArg + 1]) ?? 128; iArg += 2 }
     else if flag == "--eval_stdin" { evalStdin = true; iArg += 1 }
+    else if flag == "--tokenize_stdin" { tokenizeStdin = true; iArg += 1 }
     else { iArg += 1 }
 }
-if maxTokens < 0 { maxTokens = chatMode ? 512 : 256 }
-if evalStdin && maxSeq > 2048 { maxSeq = 2048 } // keep eval harness KV compact
+if maxTokens < 0 { maxTokens = (chatMode || serveMode) ? 512 : 256 }
+if evalStdin && maxSeq > 2048 { maxSeq = 2048 }
+
+// Fast path: --tokenize_stdin skips Metal init completely for instant BPE testing
+if tokenizeStdin {
+    let tPath = tokenizerPathArg ?? autoFindTokenizer(modelPath: modelPath)
+    guard let p = tPath, let bpe = BPETokenizer(path: p, vocabSize: 151936) else {
+        fputs("Error: could not load tokenizer.json\n", stderr); exit(1)
+    }
+    while let line = readLine() {
+        let decodedLine = line.replacingOccurrences(of: "\\n", with: "\n")
+        let ids = bpe.encode(decodedLine, allowSpecial: false)
+        print(ids.map(String.init).joined(separator: " "))
+        fflush(stdout)
+    }
+    exit(0)
+}
+
+// MARK: - mmap & Metal Setup
 
 let tLoad0 = CFAbsoluteTimeGetCurrent()
 let fd = open(modelPath, O_RDONLY)
@@ -596,6 +875,11 @@ do {
         vocab.append(s); vp = vp.advanced(by: len)
     }
 }
+
+let bpeTokenizer: BPETokenizer? = evalStdin ? nil : {
+    guard let p = tokenizerPathArg ?? autoFindTokenizer(modelPath: modelPath) else { return nil }
+    return BPETokenizer(path: p, vocabSize: V)
+}()
 let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
 
 let kvBytesTotal = 2 * nL * maxSeq * kvOut * 2
@@ -618,6 +902,8 @@ let dnPartsBuf = dev.makeBuffer(length: topK * d * 4, options: .storageModeShare
 let logitsBuf = dev.makeBuffer(length: V * 4, options: .storageModeShared)!
 let kCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
 let vCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
+
+// MARK: - Inference Step & Sampling
 
 func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Double) {
     let t0 = CFAbsoluteTimeGetCurrent()
@@ -770,20 +1056,19 @@ func argmaxLogits() -> Int {
     return bestI
 }
 
-// Qwen3-Instruct-2507 Sampler: Presence Penalty + Top-K + Temperature + Top-P
-func sampleNextToken(seen: [UInt8]) -> Int {
-    if useGreedy || temp <= 0.0 { return argmaxLogits() }
+func sampleNextToken(seen: [UInt8], t: Float, p: Float, kVal: Int, pp: Float, greedy: Bool) -> Int {
+    if greedy || t <= 0.0 { return argmaxLogits() }
     let lp = logitsBuf.contents().assumingMemoryBound(to: Float.self)
-    let k = max(1, min(topKVal, 256))
+    let k = max(1, min(kVal, 256))
     var topIds = [Int](repeating: 0, count: k)
     var topVals = [Float](repeating: -Float.infinity, count: k)
     var minPos = 0
     var minVal = -Float.infinity
-    let usePP = presencePenalty > 0.0
+    let usePP = pp > 0.0
 
     for i in 0..<V {
         var v = lp[i]
-        if usePP && seen[i] != 0 { v -= presencePenalty }
+        if usePP && seen[i] != 0 { v -= pp }
         if v > minVal {
             topIds[minPos] = i
             topVals[minPos] = v
@@ -804,9 +1089,9 @@ func sampleNextToken(seen: [UInt8]) -> Int {
     var probs = [Double](repeating: 0.0, count: k)
     var sumP = 0.0
     for j in 0..<k {
-        let p = exp(Double((pairs[j].val - maxL) / temp))
-        probs[j] = p
-        sumP += p
+        let pr = exp(Double((pairs[j].val - maxL) / t))
+        probs[j] = pr
+        sumP += pr
     }
     guard sumP > 0.0 else { return pairs[0].id }
 
@@ -815,7 +1100,7 @@ func sampleNextToken(seen: [UInt8]) -> Int {
     for j in 0..<k {
         probs[j] /= sumP
         cum += probs[j]
-        if cum >= Double(topP) { keep = j + 1; break }
+        if cum >= Double(p) { keep = j + 1; break }
     }
     var renorm = 0.0
     for j in 0..<keep { renorm += probs[j] }
@@ -830,8 +1115,10 @@ func sampleNextToken(seen: [UInt8]) -> Int {
     return pairs[keep - 1].id
 }
 
+// Unified Tokenizer Entry Point (Real BPE if loaded, fallback greedy longest-prefix)
 var byFirst: [UInt8: [(bytes: [UInt8], id: Int)]] = [:]
-func encodeGreedy(_ text: String) -> [Int] {
+func encodeText(_ text: String) -> [Int] {
+    if let bpe = bpeTokenizer { return bpe.encode(text, allowSpecial: false) }
     if byFirst.isEmpty {
         for (id, s) in vocab.enumerated() {
             let b = Array(s.utf8)
@@ -856,10 +1143,18 @@ func encodeGreedy(_ text: String) -> [Int] {
     return ids
 }
 
+func appendTokenBytes(_ id: Int, into buf: inout [UInt8]) {
+    if let bpe = bpeTokenizer, id >= 0 && id < bpe.idToBytes.count {
+        buf.append(contentsOf: bpe.idToBytes[id])
+    } else if id >= 0 && id < vocab.count {
+        buf.append(contentsOf: vocab[id].utf8)
+    }
+}
+
 let IM_START = 151644
 let IM_END   = 151645
 let EOS_ID   = 151643
-let NL_TOKS  = encodeGreedy("\n")
+let NL_TOKS  = encodeText("\n")
 
 func prefillTokens(_ toks: [Int], pos: inout Int, runLastLM: Bool) -> Double {
     let t0 = CFAbsoluteTimeGetCurrent()
@@ -871,7 +1166,329 @@ func prefillTokens(_ toks: [Int], pos: inout Int, runLastLM: Bool) -> Double {
     return CFAbsoluteTimeGetCurrent() - t0
 }
 
-// Machine-readable eval mode (100% compatible with eval_30b_moe_metal.py)
+// MARK: - OpenAI-Compatible Local HTTP Server (--serve)
+
+func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            sent += n
+        }
+        return true
+    }
+}
+
+func writeString(_ fd: Int32, _ s: String) -> Bool {
+    return writeAll(fd, Data(s.utf8))
+}
+
+func toJSONString(_ obj: Any) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+          let s = String(data: data, encoding: .utf8) else { return "{}" }
+    return s
+}
+
+func sendJSON(_ fd: Int32, status: String = "200 OK", obj: Any) {
+    let body = Data(toJSONString(obj).utf8)
+    let hdr = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+    _ = writeString(fd, hdr)
+    _ = writeAll(fd, body)
+}
+
+func readHTTPRequest(_ fd: Int32) -> (method: String, path: String, body: Data)? {
+    var raw = Data()
+    var buf = [UInt8](repeating: 0, count: 16384)
+    let sep = Data("\r\n\r\n".utf8)
+    var headerEnd: Range<Data.Index>? = nil
+    var contentLen = 0
+
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n <= 0 {
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+        raw.append(buf, count: n)
+        if headerEnd == nil, let r = raw.range(of: sep) {
+            headerEnd = r
+            if let hdrStr = String(data: raw[..<r.lowerBound], encoding: .utf8) {
+                for line in hdrStr.components(separatedBy: "\r\n") {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        contentLen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
+                }
+            }
+        }
+        if let r = headerEnd {
+            if raw.count - r.upperBound >= contentLen { break }
+        }
+        if raw.count > 8 * 1024 * 1024 { break }
+    }
+
+    guard let r = headerEnd,
+          let hdrStr = String(data: raw[..<r.lowerBound], encoding: .utf8),
+          let firstLine = hdrStr.components(separatedBy: "\r\n").first else { return nil }
+    let parts = firstLine.split(separator: " ")
+    guard parts.count >= 2 else { return nil }
+    let bodyStart = r.upperBound
+    let bodyEnd = min(raw.count, bodyStart + contentLen)
+    let body = bodyEnd > bodyStart ? Data(raw[bodyStart..<bodyEnd]) : Data()
+    return (String(parts[0]), String(parts[1]), body)
+}
+
+func extractMessageContent(_ raw: Any?) -> String {
+    if let s = raw as? String { return s }
+    if let arr = raw as? [[String: Any]] {
+        return arr.compactMap { item in
+            (item["type"] as? String) == "text" ? (item["text"] as? String) : nil
+        }.joined()
+    }
+    return ""
+}
+
+func buildChatMLTokens(_ messages: [[String: Any]]) -> [Int] {
+    var ids: [Int] = []
+    for msg in messages {
+        let role = (msg["role"] as? String) ?? "user"
+        let content = extractMessageContent(msg["content"])
+        ids.append(IM_START)
+        ids.append(contentsOf: encodeText(role + "\n" + content))
+        ids.append(IM_END)
+        ids.append(contentsOf: NL_TOKS)
+    }
+    ids.append(IM_START)
+    ids.append(contentsOf: encodeText("assistant\n"))
+    return ids
+}
+
+func runServer() -> Never {
+    signal(SIGPIPE, SIG_IGN)
+    let sfd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard sfd >= 0 else { fatalError("socket() failed") }
+    var yes: Int32 = 1
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = servePort.bigEndian
+    _ = serveHost.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+    let bindRes = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(sfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindRes == 0 else { fatalError("bind(\(serveHost):\(servePort)) failed (errno=\(errno))") }
+    guard Darwin.listen(sfd, 16) == 0 else { fatalError("listen() failed") }
+
+    let tokStr = bpeTokenizer != nil ? "Exact BPE (\(bpeTokenizer!.vocabCount) vocab, \(bpeTokenizer!.mergeCount) merges)" : "Greedy Vocab Fallback"
+    print("OpenAI Server READY -> http://\(serveHost):\(servePort)/v1/chat/completions")
+    print("Model ID: \(modelName) | Tokenizer: \(tokStr) | KV Prefix Cache: ON (\(maxSeq) tok)")
+    fflush(stdout)
+
+    var cachedTokens: [Int] = []
+    var reqCounter = 0
+
+    while true {
+        var caddr = sockaddr_in()
+        var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let cfd = withUnsafeMutablePointer(to: &caddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.accept(sfd, $0, &clen)
+            }
+        }
+        if cfd < 0 { continue }
+        defer { Darwin.close(cfd) }
+
+        guard let req = readHTTPRequest(cfd) else { continue }
+        let pathNoQuery = req.path.split(separator: "?").first.map(String.init) ?? req.path
+
+        if req.method == "OPTIONS" {
+            _ = writeString(cfd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            continue
+        }
+        if req.method == "GET" && (pathNoQuery == "/health" || pathNoQuery == "/") {
+            sendJSON(cfd, obj: ["status": "ok", "model": modelName, "ctx": maxSeq, "bpe": bpeTokenizer != nil])
+            continue
+        }
+        if req.method == "GET" && pathNoQuery == "/v1/models" {
+            sendJSON(cfd, obj: [
+                "object": "list",
+                "data": [[
+                    "id": modelName,
+                    "object": "model",
+                    "created": Int(Date().timeIntervalSince1970),
+                    "owned_by": "tilelut"
+                ]]
+            ])
+            continue
+        }
+        guard req.method == "POST" && pathNoQuery == "/v1/chat/completions" else {
+            sendJSON(cfd, status: "404 Not Found", obj: ["error": ["message": "Not found: \(req.method) \(pathNoQuery)", "type": "invalid_request_error"]])
+            continue
+        }
+
+        guard let bodyObj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+              let messages = bodyObj["messages"] as? [[String: Any]] else {
+            sendJSON(cfd, status: "400 Bad Request", obj: ["error": ["message": "Invalid JSON or missing messages array", "type": "invalid_request_error"]])
+            continue
+        }
+
+        let reqModel = (bodyObj["model"] as? String) ?? modelName
+        let stream = (bodyObj["stream"] as? Bool) ?? false
+        let includeUsage = ((bodyObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? false
+        let reqMaxToks = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int) ?? maxTokens
+        let reqTemp = (bodyObj["temperature"] as? NSNumber)?.floatValue ?? temp
+        let reqTopP = (bodyObj["top_p"] as? NSNumber)?.floatValue ?? topP
+        let reqTopK = (bodyObj["top_k"] as? Int) ?? topKVal
+        let reqPP   = (bodyObj["presence_penalty"] as? NSNumber)?.floatValue ?? presencePenalty
+        var stopSeqs: [String] = []
+        if let s = bodyObj["stop"] as? String, !s.isEmpty { stopSeqs = [s] }
+        else if let arr = bodyObj["stop"] as? [String] { stopSeqs = arr.filter { !$0.isEmpty } }
+
+        var promptIds = buildChatMLTokens(messages)
+        if promptIds.count > maxSeq - 8 {
+            promptIds = Array(promptIds.suffix(maxSeq - 8))
+        }
+
+        // Longest Common Prefix reuse against KV cache (always re-runs at least final token for logits)
+        var common = 0
+        let maxCommon = min(cachedTokens.count, max(0, promptIds.count - 1))
+        while common < maxCommon && cachedTokens[common] == promptIds[common] { common += 1 }
+
+        var pos = common
+        let toPrefill = Array(promptIds[common...])
+        let pfDt = prefillTokens(toPrefill, pos: &pos, runLastLM: true)
+        cachedTokens = promptIds
+
+        reqCounter += 1
+        let compId = "chatcmpl-tilelut-\(Int(Date().timeIntervalSince1970))-\(reqCounter)"
+        let created = Int(Date().timeIntervalSince1970)
+
+        var seen = [UInt8](repeating: 0, count: V)
+        var pendingUTF8: [UInt8] = []
+        var fullText = ""
+        var genN = 0
+        var finishReason = "length"
+        var clientAlive = true
+
+        if stream {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            clientAlive = writeString(cfd, hdr)
+            if clientAlive {
+                let roleChunk: [String: Any] = [
+                    "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                    "choices": [["index": 0, "delta": ["role": "assistant", "content": ""], "finish_reason": NSNull()]]
+                ]
+                clientAlive = writeString(cfd, "data: \(toJSONString(roleChunk))\n\n")
+            }
+        }
+
+        let tGen0 = CFAbsoluteTimeGetCurrent()
+        var nextTok = sampleNextToken(seen: seen, t: reqTemp, p: reqTopP, kVal: reqTopK, pp: reqPP, greedy: useGreedy)
+
+        for step in 0..<reqMaxToks {
+            if !clientAlive { break }
+            if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START {
+                finishReason = "stop"; break
+            }
+            seen[nextTok] = 1
+            genN += 1
+
+            appendTokenBytes(nextTok, into: &pendingUTF8)
+            let piece = flushValidUTF8(&pendingUTF8)
+            if !piece.isEmpty {
+                fullText += piece
+                if !stopSeqs.isEmpty {
+                    var hitStop = false
+                    for s in stopSeqs {
+                        if let r = fullText.range(of: s) {
+                            fullText = String(fullText[..<r.lowerBound])
+                            hitStop = true; finishReason = "stop"; break
+                        }
+                    }
+                    if hitStop { break }
+                }
+                if stream {
+                    let chunk: [String: Any] = [
+                        "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                        "choices": [["index": 0, "delta": ["content": piece], "finish_reason": NSNull()]]
+                    ]
+                    clientAlive = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
+                    if !clientAlive { break }
+                }
+            }
+
+            if step + 1 >= reqMaxToks || pos >= maxSeq - 1 { break }
+            _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
+            pos += 1
+            cachedTokens.append(nextTok)
+            nextTok = sampleNextToken(seen: seen, t: reqTemp, p: reqTopP, kVal: reqTopK, pp: reqPP, greedy: useGreedy)
+        }
+
+        if !pendingUTF8.isEmpty {
+            let tail = String(decoding: pendingUTF8, as: UTF8.self)
+            fullText += tail
+            if stream && clientAlive && !tail.isEmpty {
+                let chunk: [String: Any] = [
+                    "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                    "choices": [["index": 0, "delta": ["content": tail], "finish_reason": NSNull()]]
+                ]
+                _ = writeString(cfd, "data: \(toJSONString(chunk))\n\n")
+            }
+        }
+
+        let genDt = CFAbsoluteTimeGetCurrent() - tGen0
+        let usageObj: [String: Any] = [
+            "prompt_tokens": promptIds.count,
+            "completion_tokens": genN,
+            "total_tokens": promptIds.count + genN,
+            "prompt_tokens_details": ["cached_tokens": common]
+        ]
+
+        if stream {
+            if clientAlive {
+                let endChunk: [String: Any] = [
+                    "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                    "choices": [["index": 0, "delta": [String: Any](), "finish_reason": finishReason]]
+                ]
+                _ = writeString(cfd, "data: \(toJSONString(endChunk))\n\n")
+                if includeUsage {
+                    let uChunk: [String: Any] = [
+                        "id": compId, "object": "chat.completion.chunk", "created": created, "model": reqModel,
+                        "choices": [], "usage": usageObj
+                    ]
+                    _ = writeString(cfd, "data: \(toJSONString(uChunk))\n\n")
+                }
+                _ = writeString(cfd, "data: [DONE]\n\n")
+            }
+        } else {
+            sendJSON(cfd, obj: [
+                "id": compId, "object": "chat.completion", "created": created, "model": reqModel,
+                "choices": [[
+                    "index": 0,
+                    "message": ["role": "assistant", "content": fullText],
+                    "finish_reason": finishReason
+                ]],
+                "usage": usageObj
+            ])
+        }
+
+        print(String(format: "[POST /v1/chat/completions] stream=%@ | prompt=%d (cached=%d, prefill=%d in %.2fs) | gen=%d tok @ %.1f tok/s | finish=%@",
+                     stream ? "true" : "false", promptIds.count, common, toPrefill.count, pfDt, genN, Double(genN) / max(genDt, 1e-6), finishReason))
+        fflush(stdout)
+    }
+}
+
+// MARK: - Modes Dispatch
+
 if evalStdin {
     print("READY"); fflush(stdout)
     let lp = logitsBuf.contents().assumingMemoryBound(to: Float.self)
@@ -893,13 +1510,17 @@ if evalStdin {
     exit(0)
 }
 
+let tokBadge = bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab"
 print("============================================================================================")
-print("Flash3b-LUT MoE Engine v3 (Multi-Turn Chat + Configurable KV + Qwen3 Sampler) | GPU: \(dev.name)")
-print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | Load: %.0f ms",
-             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, loadMs))
+print("Flash3b-LUT MoE Engine v4 (OpenAI Server + Exact BPE + Configurable KV) | GPU: \(dev.name)")
+print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | %@ | Load: %.0f ms",
+             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, tokBadge, loadMs))
 print("============================================================================================")
 
-// Interactive Multi-Turn ChatML REPL (--chat)
+if serveMode {
+    runServer()
+}
+
 if chatMode {
     let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "temp=%.2f top_p=%.2f top_k=%d pp=%.2f", temp, topP, topKVal, presencePenalty)
     print("Interactive Chat READY [\(modeStr) | max_tokens=\(maxTokens)] — commands: /clear, /stats, /quit\n")
@@ -907,7 +1528,7 @@ if chatMode {
 
     func injectSystem() {
         if let sys = systemPrompt, !sys.isEmpty {
-            let sysToks = [IM_START] + encodeGreedy("system\n" + sys) + [IM_END] + NL_TOKS
+            let sysToks = [IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS
             _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
         }
     }
@@ -920,8 +1541,7 @@ if chatMode {
         if trimmed.isEmpty { continue }
         if trimmed == "/quit" || trimmed == "/exit" { break }
         if trimmed == "/clear" {
-            pos = 0
-            injectSystem()
+            pos = 0; injectSystem()
             print("[KV cache cleared — pos=\(pos)/\(maxSeq)]")
             continue
         }
@@ -934,27 +1554,30 @@ if chatMode {
             continue
         }
 
-        let turnToks = [IM_START] + encodeGreedy("user\n" + trimmed) + [IM_END] + NL_TOKS + [IM_START] + encodeGreedy("assistant\n")
+        let turnToks = [IM_START] + encodeText("user\n" + trimmed) + [IM_END] + NL_TOKS + [IM_START] + encodeText("assistant\n")
         let pfDt = prefillTokens(turnToks, pos: &pos, runLastLM: true)
 
         var seen = [UInt8](repeating: 0, count: V)
-        var nextTok = sampleNextToken(seen: seen)
+        var pendingUTF8: [UInt8] = []
+        var nextTok = sampleNextToken(seen: seen, t: temp, p: topP, kVal: topKVal, pp: presencePenalty, greedy: useGreedy)
         print("\nQwen3-30B> ", terminator: ""); fflush(stdout)
 
         let tGen0 = CFAbsoluteTimeGetCurrent()
         var genN = 0
         for _ in 0..<maxTokens {
             if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START { break }
-            print(vocab[nextTok], terminator: ""); fflush(stdout)
+            appendTokenBytes(nextTok, into: &pendingUTF8)
+            let piece = flushValidUTF8(&pendingUTF8)
+            if !piece.isEmpty { print(piece, terminator: ""); fflush(stdout) }
             seen[nextTok] = 1
             genN += 1
             if pos >= maxSeq - 4 { print("\n[Hit --ctx \(maxSeq) limit]"); break }
             _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
             pos += 1
-            nextTok = sampleNextToken(seen: seen)
+            nextTok = sampleNextToken(seen: seen, t: temp, p: topP, kVal: topKVal, pp: presencePenalty, greedy: useGreedy)
         }
+        if !pendingUTF8.isEmpty { print(String(decoding: pendingUTF8, as: UTF8.self), terminator: ""); fflush(stdout) }
         let genDt = CFAbsoluteTimeGetCurrent() - tGen0
-        // Close assistant turn in KV cache so subsequent turns stay aligned with ChatML
         _ = prefillTokens([IM_END] + NL_TOKS, pos: &pos, runLastLM: false)
         print(String(format: "\n[prefill %d tok in %.2fs | gen %d tok @ %.1f tok/s | KV %d/%d]",
                      turnToks.count, pfDt, genN, Double(genN) / max(genDt, 1e-6), pos, maxSeq))
@@ -962,18 +1585,18 @@ if chatMode {
     exit(0)
 }
 
-// Single-turn --prompt mode
 if let prompt = userPrompt {
     var pos = 0
     if let sys = systemPrompt, !sys.isEmpty {
-        let sysToks = [IM_START] + encodeGreedy("system\n" + sys) + [IM_END] + NL_TOKS
+        let sysToks = [IM_START] + encodeText("system\n" + sys) + [IM_END] + NL_TOKS
         _ = prefillTokens(sysToks, pos: &pos, runLastLM: false)
     }
-    let pIds = [IM_START] + encodeGreedy("user\n" + prompt) + [IM_END] + NL_TOKS + [IM_START] + encodeGreedy("assistant\n")
+    let pIds = [IM_START] + encodeText("user\n" + prompt) + [IM_END] + NL_TOKS + [IM_START] + encodeText("assistant\n")
     _ = prefillTokens(pIds, pos: &pos, runLastLM: true)
 
     var seen = [UInt8](repeating: 0, count: V)
-    var nextTok = sampleNextToken(seen: seen)
+    var pendingUTF8: [UInt8] = []
+    var nextTok = sampleNextToken(seen: seen, t: temp, p: topP, kVal: topKVal, pp: presencePenalty, greedy: useGreedy)
     let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "T=%.1f P=%.1f K=%d PP=%.1f", temp, topP, topKVal, presencePenalty)
     print("\n[Qwen3-30B-A3B-Instruct 2.01 b/w | \(modeStr)]: ", terminator: "")
     fflush(stdout)
@@ -981,14 +1604,17 @@ if let prompt = userPrompt {
     var genN = 0
     for _ in 0..<maxTokens {
         if nextTok == IM_END || nextTok == EOS_ID || nextTok == IM_START { break }
-        print(vocab[nextTok], terminator: ""); fflush(stdout)
+        appendTokenBytes(nextTok, into: &pendingUTF8)
+        let piece = flushValidUTF8(&pendingUTF8)
+        if !piece.isEmpty { print(piece, terminator: ""); fflush(stdout) }
         seen[nextTok] = 1
         genN += 1
         if pos >= maxSeq - 1 { break }
         _ = stepToken(tokId: nextTok, pos: pos, runLM: true)
         pos += 1
-        nextTok = sampleNextToken(seen: seen)
+        nextTok = sampleNextToken(seen: seen, t: temp, p: topP, kVal: topKVal, pp: presencePenalty, greedy: useGreedy)
     }
+    if !pendingUTF8.isEmpty { print(String(decoding: pendingUTF8, as: UTF8.self), terminator: ""); fflush(stdout) }
     let dt = CFAbsoluteTimeGetCurrent() - tGen0
     print(String(format: "\n\n[Generated %d tokens in %.2fs = %.1f tok/s]", genN, dt, Double(genN) / max(dt, 1e-6)))
     exit(0)

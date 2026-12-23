@@ -27,7 +27,7 @@ Dense `Qwen2.5` rows were evaluated on Python `Stdlib` and `WikiText-2` raw vali
 | **Qwen2.5-3B** `MLX Q2 (g32)` | `1,115 MB` | `294,501.54` | `74,142.81` | `26.0%` | `29.0%` | `25.2%` | `38.0%` | `29.6%` | `79.7 tok/s` |
 | **Qwen2.5-3B** **`TileLUT v3.3`** (`2.02 b/w`) | **`1,037.0 MB`** | **`12.53`** | **`20.19`** | **`63.5%`** | **`34.5%`** | **`29.6%`** | **`65.5%`** | **`48.3%`** | **`48.0 / 49.0 tok/s`** |
 | **Qwen2.5-7B** **`TileLUT v3.2`** (`2.01 b/w`, Pure S1) | **`2,804.7 MB`** | **`13.15`** | **`20.22`** | **`70.0%`** | **`42.5%`** | **`49.2%`** | **`77.5%`** | **`59.8%`** | **`23.9 / 24.1 tok/s`** |
-| **Qwen3-30B-A3B-Instruct-2507** **`TileLUT-MoE v3`** (`2.01 b/w`, Pure S1)* | **`8.27 GB`** | **`11.56`** | **`11.79`** | **`97.2%`** | **`91.1%`** | **`73.0%`** | **`85.4%`** | **`86.7%`** | **`45.5 / 46.5 tok/s`** |
+| **Qwen3-30B-A3B-Instruct-2507** **`TileLUT-MoE v4`** (`2.01 b/w`, Pure S1)* | **`8.27 GB`** | **`11.56`** | **`11.79`** | **`97.2%`** | **`91.1%`** | **`73.0%`** | **`85.4%`** | **`86.7%`** | **`45.5 / 46.5 tok/s`** |
 
 *Standard Q4 (~17.2-18.6 GB) overflows 16 GB unified memory into SSD swap; `TileLUT-MoE` fits with ~7.7 GB headroom. Accuracy row uses `--preset tight` (`2,742` questions: ARC-E `500`, full ARC-C `1,172`, 57-subject MMLU `570`, BoolQ `500`).*
 
@@ -121,6 +121,9 @@ python3 lut/training/flash3b_lut_moe_stream30b.py \
 swiftc -O lut/engines/flash3b_lut_moe_engine.swift \
   -framework Metal -framework Foundation -o bin/flash3b_lut_moe_engine
 ./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --bench_tokens 128
+# OpenAI-compatible HTTP server (SSE streaming + automatic KV prefix cache + exact BPE)
+./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --serve 8080 --ctx 8192
+
 # Interactive multi-turn ChatML REPL (8K KV cache, Qwen3 Temp 0.7 / Top-P 0.8 / Top-K 20)
 ./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --chat --ctx 8192
 ./bin/flash3b_lut_moe_engine flash3b_qwen3_30b_a3b.f3bm --ctx 8192 \
@@ -177,7 +180,7 @@ python3 tile/training/export_f3b_v2.py --ckpt smollm2_sp25.pt --out smollm2_sp25
 ## Known Limitations
 
 - **Small-model MMLU retention at 2 bits:** At `1.5B` and `3B`, `2.02 b/w` retains strong ARC-Easy/BoolQ performance and beats `MLX Q2` by `+15-19 pts`, but still lags `4-bit` (`MLX Q4`) on factual MMLU (`28.4-29.6%` vs. `54.0-61.6%`). Scaling to `7B` (`49.2%` MMLU / `59.8%` avg) and `30B-A3B MoE` (`73.0%` MMLU / `86.7%` avg across `2,742` questions) substantially closes this gap even before Stage-2 KL polish.
-- **Greedy vocab matching & single-token prefill in Swift CLIs:** The `Qwen3-30B-A3B` perplexity row uses `10 x 192` validation tokens (vs. `20 x 192` on dense `Qwen2.5`), while zero-shot accuracy uses `--preset tight` (`2,742` questions); full-split evaluation is supported via `lut/eval/eval_30b_moe_metal.py --preset full`. Prompts passed via `--prompt`/`--chat` use longest-prefix vocab matching rather than a full BPE merge table and token-by-token (`T=1`) prefill (`flash3b_lut_moe_engine` v3 supports configurable `--ctx` up to `16384` and Qwen3 `temp 0.7 / top-p 0.8 / top-k 20 / presence_penalty 1.0` sampling; dense `.f3bl` CLIs remain greedy with a `1024`/`2048` cap).
+- **Greedy vocab matching & single-token prefill in Swift CLIs:** The `Qwen3-30B-A3B` perplexity row uses `10 x 192` validation tokens (vs. `20 x 192` on dense `Qwen2.5`), while zero-shot accuracy uses `--preset tight` (`2,742` questions); full-split evaluation is supported via `lut/eval/eval_30b_moe_metal.py --preset full`. Prompt prefill runs token-by-token (`T=1`). `flash3b_lut_moe_engine` v4 supports exact Hugging Face `tokenizer.json` byte-level BPE (auto-discovered or via `--tokenizer`, falling back to longest-prefix matching if absent), configurable `--ctx` up to `32768`, Qwen3 `temp 0.7 / top-p 0.8 / top-k 20 / presence_penalty 1.0` sampling, and an OpenAI-compatible `--serve` HTTP/SSE server with KV prefix caching; dense `.f3bl` CLIs remain greedy with longest-prefix matching and a `1024`/`2048` cap.
 - **Block-projected large-model numbers:** `32B`, `70B`, and `1T` speeds measure isolated blocks rather than end-to-end trained checkpoints.
 
 ## License
