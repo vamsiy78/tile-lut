@@ -357,15 +357,17 @@ kernel void gqa_attn_grouped_sk(
     uint  lane  [[thread_index_in_simdgroup]],
     uint  sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half4 s_K[8][32]; // 2 KB
-    threadgroup half4 s_V[8][32]; // 2 KB
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2   = 0.6931471805599453f;
+    threadgroup half4 s_K[16][32]; // 4 KB
+    threadgroup half4 s_V[16][32]; // 4 KB
 
     uint kv_h = tgid.x;
     uint sp   = tgid.y;
     uint n_splits = max(p.pad, 1u);
-    uint g_size   = p.n_heads / p.n_kv; // 8
+    uint g_size   = p.n_heads / p.n_kv;
     uint h        = kv_h * g_size + sg_id;
-    uint hd4      = p.hd >> 2;          // 32
+    uint hd4      = p.hd >> 2;
 
     uint chunk   = (p.seq_len + n_splits - 1u) / n_splits;
     uint t_start = sp * chunk;
@@ -380,34 +382,72 @@ kernel void gqa_attn_grouped_sk(
         return;
     }
 
-    float4 qv = (sg_id < g_size) ? q_buf4[h * hd4 + lane] : float4(0.0f);
+    float4 qv = (sg_id < g_size) ? (q_buf4[h * hd4 + lane] * (p.scale * LOG2E)) : float4(0.0f);
     uint64_t kv_stride4 = uint64_t(p.n_kv) * hd4;
     uint64_t kv_base4   = uint64_t(p.kv_layer_off) * kv_stride4 + uint64_t(kv_h) * hd4;
 
     float m = -1e30f, l = 0.0f;
     float4 acc = float4(0.0f);
 
-    uint k_idx = tid >> 5;   // 0..7
-    uint d_idx = tid & 31u;  // 0..31
+    uint k_idx = tid >> 5;
+    uint d_idx = tid & 31u;
 
-    for (uint tb = t_start; tb < t_end; tb += 8u) {
-        uint t_cur = tb + k_idx;
-        if (t_cur < t_end) {
-            uint64_t off = kv_base4 + uint64_t(t_cur) * kv_stride4 + d_idx;
-            s_K[k_idx][d_idx] = k_cache4[off];
-            s_V[k_idx][d_idx] = v_cache4[off];
+    for (uint tb = t_start; tb < t_end; tb += 16u) {
+        uint t0 = tb + k_idx;
+        uint t1 = t0 + 8u;
+        if (t0 < t_end) {
+            uint64_t off0 = kv_base4 + uint64_t(t0) * kv_stride4 + d_idx;
+            s_K[k_idx][d_idx] = k_cache4[off0];
+            s_V[k_idx][d_idx] = v_cache4[off0];
+        }
+        if (t1 < t_end) {
+            uint64_t off1 = kv_base4 + uint64_t(t1) * kv_stride4 + d_idx;
+            s_K[k_idx + 8u][d_idx] = k_cache4[off1];
+            s_V[k_idx + 8u][d_idx] = v_cache4[off1];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint lim = min(8u, t_end - tb);
-        for (uint k = 0u; k < lim; ++k) {
-            float score = simd_sum(dot(qv, float4(s_K[k][lane]))) * p.scale;
-            float m_new = max(m, score);
-            float alpha = exp(m - m_new);
-            float w     = exp(score - m_new);
+        uint lim = min(16u, t_end - tb);
+        uint k = 0u;
+        for (; k + 8u <= lim; k += 8u) {
+            float s0 = simd_sum(dot(qv, float4(s_K[k + 0u][lane])));
+            float s1 = simd_sum(dot(qv, float4(s_K[k + 1u][lane])));
+            float s2 = simd_sum(dot(qv, float4(s_K[k + 2u][lane])));
+            float s3 = simd_sum(dot(qv, float4(s_K[k + 3u][lane])));
+            float s4 = simd_sum(dot(qv, float4(s_K[k + 4u][lane])));
+            float s5 = simd_sum(dot(qv, float4(s_K[k + 5u][lane])));
+            float s6 = simd_sum(dot(qv, float4(s_K[k + 6u][lane])));
+            float s7 = simd_sum(dot(qv, float4(s_K[k + 7u][lane])));
+
+            float tm = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7)));
+            float mn = max(m, tm);
+            float alpha = (l > 0.0f) ? fast::exp2(m - mn) : 0.0f;
+
+            float w0 = fast::exp2(s0 - mn), w1 = fast::exp2(s1 - mn);
+            float w2 = fast::exp2(s2 - mn), w3 = fast::exp2(s3 - mn);
+            float w4 = fast::exp2(s4 - mn), w5 = fast::exp2(s5 - mn);
+            float w6 = fast::exp2(s6 - mn), w7 = fast::exp2(s7 - mn);
+
+            acc = acc * alpha
+                + w0 * float4(s_V[k + 0u][lane])
+                + w1 * float4(s_V[k + 1u][lane])
+                + w2 * float4(s_V[k + 2u][lane])
+                + w3 * float4(s_V[k + 3u][lane])
+                + w4 * float4(s_V[k + 4u][lane])
+                + w5 * float4(s_V[k + 5u][lane])
+                + w6 * float4(s_V[k + 6u][lane])
+                + w7 * float4(s_V[k + 7u][lane]);
+            l = l * alpha + (((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7)));
+            m = mn;
+        }
+        for (; k < lim; ++k) {
+            float sc = simd_sum(dot(qv, float4(s_K[k][lane])));
+            float mn = max(m, sc);
+            float alpha = (l > 0.0f) ? fast::exp2(m - mn) : 0.0f;
+            float w = fast::exp2(sc - mn);
             acc = acc * alpha + w * float4(s_V[k][lane]);
-            l   = l * alpha + w;
-            m   = m_new;
+            l = l * alpha + w;
+            m = mn;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -419,7 +459,7 @@ kernel void gqa_attn_grouped_sk(
         uint slot = h * n_splits + sp;
         part_out4[slot * hd4 + lane] = acc;
         if (lane == 0u) {
-            part_ml[slot * 2u]      = m;
+            part_ml[slot * 2u]      = m * LN2;
             part_ml[slot * 2u + 1u] = l;
         }
     }
@@ -455,6 +495,204 @@ kernel void gqa_attn_grouped_reduce(
         }
     }
     a_out4[h * hd4 + lane] = acc / max(l_tot, 1e-12f);
+}
+
+
+// v12: Fused QK-Norm + RoPE + Per-Head Symmetric INT8 KV Quantization (T=1)
+kernel void qknorm_rope_kv_i8(
+    device float*       q_buf   [[buffer(0)]],
+    device float*       k_buf   [[buffer(1)]],
+    device const float* v_buf   [[buffer(2)]],
+    device const float* q_norm  [[buffer(3)]],
+    device const float* k_norm  [[buffer(4)]],
+    device char*        k_cache [[buffer(5)]],
+    device char*        v_cache [[buffer(6)]],
+    device half*        k_scale [[buffer(7)]],
+    device half*        v_scale [[buffer(8)]],
+    constant QkP& p             [[buffer(9)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_sum[4];
+    threadgroup float sg_v[4];
+    threadgroup float tmp[128];
+    bool is_q = tgid < p.n_heads;
+    uint h = is_q ? tgid : (tgid - p.n_heads);
+    float val = is_q ? q_buf[h * p.hd + tid] : k_buf[h * p.hd + tid];
+    float ss = simd_sum(val * val);
+    if (lane == 0u) sg_sum[sg_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) sg_sum[0] = rsqrt((sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]) / float(p.hd) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tmp[tid] = val * sg_sum[0] * (is_q ? q_norm[tid] : k_norm[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_hd = p.hd >> 1;
+    uint i = (tid < half_hd) ? tid : (tid - half_hd);
+    float inv_freq = exp(-float(2 * i) / float(p.hd) * log(p.rope_theta));
+    float ang = float(p.pos) * inv_freq;
+    float c = cos(ang), s = sin(ang);
+    float rot = (tid < half_hd) ? (tmp[i] * c - tmp[i + half_hd] * s) : (tmp[i + half_hd] * c + tmp[i] * s);
+
+    if (is_q) {
+        q_buf[h * p.hd + tid] = rot;
+    } else {
+        float vval = v_buf[h * p.hd + tid];
+        float ka = simd_max(abs(rot));
+        float va = simd_max(abs(vval));
+        if (lane == 0u) { sg_sum[sg_id] = ka; sg_v[sg_id] = va; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_sc = max(max(max(sg_sum[0], sg_sum[1]), max(sg_sum[2], sg_sum[3])) / 127.0f, 1e-8f);
+        float v_sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+        uint64_t kv_stride = uint64_t(p.n_kv) * p.hd;
+        uint64_t dst = (uint64_t(p.kv_layer_off) + uint64_t(p.pos)) * kv_stride + uint64_t(h) * p.hd + tid;
+        k_cache[dst] = char(clamp(rint(rot / k_sc), -127.0f, 127.0f));
+        v_cache[dst] = char(clamp(rint(vval / v_sc), -127.0f, 127.0f));
+        if (tid == 0u) {
+            uint64_t sc_dst = (uint64_t(p.kv_layer_off) + uint64_t(p.pos)) * uint64_t(p.n_kv) + uint64_t(h);
+            k_scale[sc_dst] = half(k_sc);
+            v_scale[sc_dst] = half(v_sc);
+        }
+    }
+}
+
+// v12: 8-Q-Grouped Split-KV INT8 GQA Attention (16x less KV DRAM traffic vs naive FP16!)
+kernel void gqa_attn_grouped_sk_i8(
+    device const float4* q_buf4    [[buffer(0)]],
+    device const char4*  k_cache4  [[buffer(1)]],
+    device const char4*  v_cache4  [[buffer(2)]],
+    device const half*   k_scale   [[buffer(3)]],
+    device const half*   v_scale   [[buffer(4)]],
+    device float4*       a_out4    [[buffer(5)]],
+    device float4*       part_out4 [[buffer(6)]],
+    device float*        part_ml   [[buffer(7)]],
+    constant AttnP& p              [[buffer(8)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2   = 0.6931471805599453f;
+    threadgroup char4 s_K[16][32]; // 2 KB
+    threadgroup char4 s_V[16][32]; // 2 KB
+    threadgroup float s_Ks[16];
+    threadgroup float s_Vs[16];
+
+    uint kv_h = tgid.x;
+    uint sp   = tgid.y;
+    uint n_splits = max(p.pad, 1u);
+    uint g_size   = p.n_heads / p.n_kv;
+    uint h        = kv_h * g_size + sg_id;
+    uint hd4      = p.hd >> 2;
+
+    uint chunk   = (p.seq_len + n_splits - 1u) / n_splits;
+    uint t_start = sp * chunk;
+    uint t_end   = min(t_start + chunk, p.seq_len);
+
+    if (t_start >= t_end) {
+        if (n_splits > 1u && sg_id < g_size) {
+            uint slot = h * n_splits + sp;
+            part_out4[slot * hd4 + lane] = float4(0.0f);
+            if (lane == 0u) { part_ml[slot * 2u] = -1e30f; part_ml[slot * 2u + 1u] = 0.0f; }
+        }
+        return;
+    }
+
+    float4 qv = (sg_id < g_size) ? (q_buf4[h * hd4 + lane] * (p.scale * LOG2E)) : float4(0.0f);
+    uint64_t kv_stride4 = uint64_t(p.n_kv) * hd4;
+    uint64_t kv_base4   = uint64_t(p.kv_layer_off) * kv_stride4 + uint64_t(kv_h) * hd4;
+    uint64_t sc_base    = uint64_t(p.kv_layer_off) * uint64_t(p.n_kv) + uint64_t(kv_h);
+
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    uint k_idx = tid >> 5;
+    uint d_idx = tid & 31u;
+
+    for (uint tb = t_start; tb < t_end; tb += 16u) {
+        uint t0 = tb + k_idx;
+        uint t1 = t0 + 8u;
+        if (t0 < t_end) {
+            uint64_t off0 = kv_base4 + uint64_t(t0) * kv_stride4 + d_idx;
+            s_K[k_idx][d_idx] = k_cache4[off0];
+            s_V[k_idx][d_idx] = v_cache4[off0];
+            if (d_idx == 0u) {
+                uint64_t sc_off0 = sc_base + uint64_t(t0) * uint64_t(p.n_kv);
+                s_Ks[k_idx] = float(k_scale[sc_off0]);
+                s_Vs[k_idx] = float(v_scale[sc_off0]);
+            }
+        }
+        if (t1 < t_end) {
+            uint64_t off1 = kv_base4 + uint64_t(t1) * kv_stride4 + d_idx;
+            s_K[k_idx + 8u][d_idx] = k_cache4[off1];
+            s_V[k_idx + 8u][d_idx] = v_cache4[off1];
+            if (d_idx == 0u) {
+                uint64_t sc_off1 = sc_base + uint64_t(t1) * uint64_t(p.n_kv);
+                s_Ks[k_idx + 8u] = float(k_scale[sc_off1]);
+                s_Vs[k_idx + 8u] = float(v_scale[sc_off1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint lim = min(16u, t_end - tb);
+        uint k = 0u;
+        for (; k + 8u <= lim; k += 8u) {
+            float s0 = simd_sum(dot(qv, float4(s_K[k + 0u][lane]))) * s_Ks[k + 0u];
+            float s1 = simd_sum(dot(qv, float4(s_K[k + 1u][lane]))) * s_Ks[k + 1u];
+            float s2 = simd_sum(dot(qv, float4(s_K[k + 2u][lane]))) * s_Ks[k + 2u];
+            float s3 = simd_sum(dot(qv, float4(s_K[k + 3u][lane]))) * s_Ks[k + 3u];
+            float s4 = simd_sum(dot(qv, float4(s_K[k + 4u][lane]))) * s_Ks[k + 4u];
+            float s5 = simd_sum(dot(qv, float4(s_K[k + 5u][lane]))) * s_Ks[k + 5u];
+            float s6 = simd_sum(dot(qv, float4(s_K[k + 6u][lane]))) * s_Ks[k + 6u];
+            float s7 = simd_sum(dot(qv, float4(s_K[k + 7u][lane]))) * s_Ks[k + 7u];
+
+            float tm = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7)));
+            float mn = max(m, tm);
+            float alpha = (l > 0.0f) ? fast::exp2(m - mn) : 0.0f;
+
+            float w0 = fast::exp2(s0 - mn), w1 = fast::exp2(s1 - mn);
+            float w2 = fast::exp2(s2 - mn), w3 = fast::exp2(s3 - mn);
+            float w4 = fast::exp2(s4 - mn), w5 = fast::exp2(s5 - mn);
+            float w6 = fast::exp2(s6 - mn), w7 = fast::exp2(s7 - mn);
+
+            acc = acc * alpha
+                + (w0 * s_Vs[k + 0u]) * float4(s_V[k + 0u][lane])
+                + (w1 * s_Vs[k + 1u]) * float4(s_V[k + 1u][lane])
+                + (w2 * s_Vs[k + 2u]) * float4(s_V[k + 2u][lane])
+                + (w3 * s_Vs[k + 3u]) * float4(s_V[k + 3u][lane])
+                + (w4 * s_Vs[k + 4u]) * float4(s_V[k + 4u][lane])
+                + (w5 * s_Vs[k + 5u]) * float4(s_V[k + 5u][lane])
+                + (w6 * s_Vs[k + 6u]) * float4(s_V[k + 6u][lane])
+                + (w7 * s_Vs[k + 7u]) * float4(s_V[k + 7u][lane]);
+            l = l * alpha + (((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7)));
+            m = mn;
+        }
+        for (; k < lim; ++k) {
+            float sc = simd_sum(dot(qv, float4(s_K[k][lane]))) * s_Ks[k];
+            float mn = max(m, sc);
+            float alpha = (l > 0.0f) ? fast::exp2(m - mn) : 0.0f;
+            float w = fast::exp2(sc - mn);
+            acc = acc * alpha + (w * s_Vs[k]) * float4(s_V[k][lane]);
+            l = l * alpha + w;
+            m = mn;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg_id >= g_size) return;
+    if (n_splits == 1u) {
+        a_out4[h * hd4 + lane] = acc / max(l, 1e-12f);
+    } else {
+        uint slot = h * n_splits + sp;
+        part_out4[slot * hd4 + lane] = acc;
+        if (lane == 0u) {
+            part_ml[slot * 2u]      = m * LN2;
+            part_ml[slot * 2u + 1u] = l;
+        }
+    }
 }
 
 kernel void moe_router_logits(
@@ -2205,6 +2443,109 @@ kernel void gqa_attn_simd_batched(
     a_out4[q_idx] = acc / max(l, 1e-12f);
 }
 
+
+kernel void qknorm_rope_kv_batched_i8(
+    device float*       q_buf   [[buffer(0)]],
+    device float*       k_buf   [[buffer(1)]],
+    device const float* v_buf   [[buffer(2)]],
+    device const float* q_norm  [[buffer(3)]],
+    device const float* k_norm  [[buffer(4)]],
+    device char*        k_cache [[buffer(5)]],
+    device char*        v_cache [[buffer(6)]],
+    device half*        k_scale [[buffer(7)]],
+    device half*        v_scale [[buffer(8)]],
+    constant QkP& p             [[buffer(9)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_sum[4];
+    threadgroup float sg_v[4];
+    threadgroup float tmp[128];
+    uint t = tgid.y;
+    uint pos = p.pos + t;
+    bool is_q = tgid.x < p.n_heads;
+    uint h = is_q ? tgid.x : (tgid.x - p.n_heads);
+    uint q_off = (t * p.n_heads + h) * p.hd + tid;
+    uint kv_off = (t * p.n_kv + h) * p.hd + tid;
+
+    float val = is_q ? q_buf[q_off] : k_buf[kv_off];
+    float ss = simd_sum(val * val);
+    if (lane == 0u) sg_sum[sg_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) sg_sum[0] = rsqrt((sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]) / float(p.hd) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tmp[tid] = val * sg_sum[0] * (is_q ? q_norm[tid] : k_norm[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_hd = p.hd >> 1;
+    uint i = (tid < half_hd) ? tid : (tid - half_hd);
+    float inv_freq = exp(-float(2 * i) / float(p.hd) * log(p.rope_theta));
+    float ang = float(pos) * inv_freq;
+    float c = cos(ang), s = sin(ang);
+    float rot = (tid < half_hd) ? (tmp[i] * c - tmp[i + half_hd] * s) : (tmp[i + half_hd] * c + tmp[i] * s);
+
+    if (is_q) {
+        q_buf[q_off] = rot;
+    } else {
+        float vval = v_buf[kv_off];
+        float ka = simd_max(abs(rot));
+        float va = simd_max(abs(vval));
+        if (lane == 0u) { sg_sum[sg_id] = ka; sg_v[sg_id] = va; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_sc = max(max(max(sg_sum[0], sg_sum[1]), max(sg_sum[2], sg_sum[3])) / 127.0f, 1e-8f);
+        float v_sc = max(max(max(sg_v[0], sg_v[1]), max(sg_v[2], sg_v[3])) / 127.0f, 1e-8f);
+        uint64_t kv_stride = uint64_t(p.n_kv) * p.hd;
+        uint64_t dst = (uint64_t(p.kv_layer_off) + uint64_t(pos)) * kv_stride + uint64_t(h) * p.hd + tid;
+        k_cache[dst] = char(clamp(rint(rot / k_sc), -127.0f, 127.0f));
+        v_cache[dst] = char(clamp(rint(vval / v_sc), -127.0f, 127.0f));
+        if (tid == 0u) {
+            uint64_t sc_dst = (uint64_t(p.kv_layer_off) + uint64_t(pos)) * uint64_t(p.n_kv) + uint64_t(h);
+            k_scale[sc_dst] = half(k_sc);
+            v_scale[sc_dst] = half(v_sc);
+        }
+    }
+}
+
+kernel void gqa_attn_simd_batched_i8(
+    device const float4* q_buf4   [[buffer(0)]],
+    device const char4*  k_cache4 [[buffer(1)]],
+    device const char4*  v_cache4 [[buffer(2)]],
+    device const half*   k_scale  [[buffer(3)]],
+    device const half*   v_scale  [[buffer(4)]],
+    device float4*       a_out4   [[buffer(5)]],
+    constant AttnP& p             [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    uint seq_len_t = p.seq_len + t + 1u;
+    uint kv_h = h / (p.n_heads / p.n_kv);
+    uint hd4 = p.hd >> 2;
+    uint q_idx = (t * p.n_heads + h) * hd4 + lane;
+    float4 qv = q_buf4[q_idx];
+    uint64_t kv_stride4 = uint64_t(p.n_kv) * hd4;
+    uint64_t base4 = uint64_t(p.kv_layer_off) * kv_stride4 + uint64_t(kv_h) * hd4 + lane;
+    uint64_t sc_base = uint64_t(p.kv_layer_off) * uint64_t(p.n_kv) + uint64_t(kv_h);
+
+    float m = -1e30f, l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0; s < seq_len_t; ++s) {
+        uint64_t off = base4 + uint64_t(s) * kv_stride4;
+        uint64_t sc_off = sc_base + uint64_t(s) * uint64_t(p.n_kv);
+        float score = simd_sum(dot(qv, float4(k_cache4[off]))) * (p.scale * float(k_scale[sc_off]));
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float w = exp(score - m_new);
+        acc = acc * alpha + (w * float(v_scale[sc_off])) * float4(v_cache4[off]);
+        l = l * alpha + w;
+        m = m_new;
+    }
+    a_out4[q_idx] = acc / max(l, 1e-12f);
+}
+
 kernel void moe_router_logits_batched(
     device const float4* x4     [[buffer(0)]],
     device const half4*  rw4    [[buffer(1)]],
@@ -3209,6 +3550,7 @@ var overrideTopK = 0
 var routeP: Float = 1.0
 var minK: Int = 4
 var benchCtx = false
+var kvInt8 = false
 var benchPrefill = 0
 var benchVerify = false
 var specK = 0
@@ -3256,6 +3598,7 @@ while iArg < args.count {
     else if flag == "--route_p" && iArg + 1 < args.count { routeP = max(0.1, min(1.0, Float(args[iArg + 1]) ?? 1.0)); iArg += 2 }
     else if flag == "--min_k" && iArg + 1 < args.count { minK = max(1, min(8, Int(args[iArg + 1]) ?? 4)); iArg += 2 }
     else if flag == "--bench_ctx" { benchCtx = true; iArg += 1 }
+    else if flag == "--kv_int8" { kvInt8 = true; iArg += 1 }
     else if flag == "--bench_tokens" && iArg + 1 < args.count { benchTokens = Int(args[iArg + 1]) ?? 128; iArg += 2 }
     else if flag == "--eval_stdin" { evalStdin = true; iArg += 1 }
     else if flag == "--tokenize_stdin" { tokenizeStdin = true; iArg += 1 }
@@ -3340,6 +3683,8 @@ let pRoutLog = try mkP("moe_router_logits"), pRoutSel = try mkP("moe_router_sele
 let pMoeGU = try mkP(is15bMoE ? "moe_gate_up_swiglu_15b" : (is1CbMoE ? "moe_gate_up_swiglu_1cb" : "moe_gate_up_swiglu_fused")), pMoeDn = try mkP(is15bMoE ? "moe_down_l1_15b" : (is1CbMoE ? "moe_down_l1_1cb" : "moe_down_l1")), pSum8 = try mkP("moe_sum8_residual")
 let pLM = try mkP("lm_head_int8"), pLM4 = try mkP("lm_head_int4"), pRepackLM4 = try mkP("repack_lm_int8_to_int4")
 let pAttnGrp = try mkP("gqa_attn_grouped_sk"), pAttnGrpRed = try mkP("gqa_attn_grouped_reduce")
+let pQkI8 = try mkP("qknorm_rope_kv_i8"), pAttnGrpI8 = try mkP("gqa_attn_grouped_sk_i8")
+let pQkBatI8 = try mkP("qknorm_rope_kv_batched_i8"), pAttnBatI8 = try mkP("gqa_attn_simd_batched_i8")
 let pArgmax1 = try mkP("argmax_f32_stage1"), pArgmax2 = try mkP("argmax_f32_stage2")
 let pLMBat = try mkP("lm_head_int8_batched"), pLM4Bat = try mkP("lm_head_int4_batched")
 
@@ -3409,7 +3754,9 @@ let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
 
 // Scratch Buffers (T=1 + Batched T<=64 = ~10.8 MB total)
 let MAX_CHUNK = 512
-let kvBytesTotal = 2 * nL * maxSeq * kvOut * 2
+let kvElemBytes = kvInt8 ? 1 : 2
+let kvScaleBytes = kvInt8 ? (nL * maxSeq * nKv * 2) : 16
+let kvBytesTotal = 2 * (nL * maxSeq * kvOut * kvElemBytes + (kvInt8 ? kvScaleBytes : 0))
 let hiddenBuf = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
 let normBuf   = dev.makeBuffer(length: d * 4, options: .storageModeShared)!
 let qBuf      = dev.makeBuffer(length: qOut * 4, options: .storageModeShared)!
@@ -3433,14 +3780,16 @@ let hMidBuf   = dev.makeBuffer(length: topK * inter * 4, options: .storageModeSh
 let dnPartsBuf = dev.makeBuffer(length: topK * d * 4, options: .storageModeShared)!
 let logitsBuf = dev.makeBuffer(length: V * 4, options: .storageModeShared)!
 let logitsBatBuf    = dev.makeBuffer(length: 8 * V * 4, options: .storageModeShared)!
-let attnPartBuf     = dev.makeBuffer(length: nHeads * 16 * hd * 4, options: .storageModeShared)!
-let attnMlBuf       = dev.makeBuffer(length: nHeads * 16 * 2 * 4, options: .storageModeShared)!
+let attnPartBuf     = dev.makeBuffer(length: nHeads * 32 * hd * 4, options: .storageModeShared)!
+let attnMlBuf       = dev.makeBuffer(length: nHeads * 32 * 2 * 4, options: .storageModeShared)!
 let argmaxPartValBuf = dev.makeBuffer(length: 128 * 4, options: .storageModeShared)!
 let argmaxPartIdxBuf = dev.makeBuffer(length: 128 * 4, options: .storageModeShared)!
 let argmaxOutBuf    = dev.makeBuffer(length: 16, options: .storageModeShared)!
 let activeExpCntBuf = dev.makeBuffer(length: 16, options: .storageModeShared)!
-let kCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
-let vCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * 2, options: .storageModeShared)!
+let kCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * kvElemBytes, options: .storageModeShared)!
+let vCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * kvElemBytes, options: .storageModeShared)!
+let kScaleBuf = dev.makeBuffer(length: kvScaleBytes, options: .storageModeShared)!
+let vScaleBuf = dev.makeBuffer(length: kvScaleBytes, options: .storageModeShared)!
 
 // Batched Prefill Scratch Buffers (MAX_CHUNK = 64)
 let tokIdsBatBuf = dev.makeBuffer(length: MAX_CHUNK * 4, options: .storageModeShared)!
@@ -3516,22 +3865,40 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
 
         var qkp = QkP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), pos: UInt32(pos),
                       ropeTheta: ropeTheta, eps: rmsEps, kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq))
-        enc.setComputePipelineState(pQk)
-        enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
-        enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
-        enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
-        enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
+        if kvInt8 {
+            enc.setComputePipelineState(pQkI8)
+            enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
+            enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
+            enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
+            enc.setBuffer(vCache, offset: 0, index: 6); enc.setBuffer(kScaleBuf, offset: 0, index: 7)
+            enc.setBuffer(vScaleBuf, offset: 0, index: 8); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 9)
+        } else {
+            enc.setComputePipelineState(pQk)
+            enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
+            enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
+            enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
+            enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
+        }
         enc.dispatchThreadgroups(MTLSize(width: nHeads + nKv, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
 
         let seqL = pos + 1
-        let nSplits = (seqL <= 32) ? 1 : min(16, max(2, (seqL + 31) / 32))
+        let nSplits = (seqL <= 32) ? 1 : min(32, max(2, (seqL + 31) / 32))
         var ap = AttnP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), seqLen: UInt32(seqL),
                        kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq), scale: 1.0 / sqrt(Float(hd)), pad: UInt32(nSplits))
-        enc.setComputePipelineState(pAttnGrp)
-        enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
-        enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(attnOutBuf, offset: 0, index: 3)
-        enc.setBuffer(attnPartBuf, offset: 0, index: 4); enc.setBuffer(attnMlBuf, offset: 0, index: 5)
-        enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 6)
+        if kvInt8 {
+            enc.setComputePipelineState(pAttnGrpI8)
+            enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
+            enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(kScaleBuf, offset: 0, index: 3)
+            enc.setBuffer(vScaleBuf, offset: 0, index: 4); enc.setBuffer(attnOutBuf, offset: 0, index: 5)
+            enc.setBuffer(attnPartBuf, offset: 0, index: 6); enc.setBuffer(attnMlBuf, offset: 0, index: 7)
+            enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 8)
+        } else {
+            enc.setComputePipelineState(pAttnGrp)
+            enc.setBuffer(qBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
+            enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(attnOutBuf, offset: 0, index: 3)
+            enc.setBuffer(attnPartBuf, offset: 0, index: 4); enc.setBuffer(attnMlBuf, offset: 0, index: 5)
+            enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 6)
+        }
         enc.dispatchThreadgroups(MTLSize(width: nKv, height: nSplits, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         if nSplits > 1 {
             enc.setComputePipelineState(pAttnGrpRed)
@@ -3722,20 +4089,37 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool, runAl
         // 3) Batched QK-Norm + RoPE + KV Write
         var qkp = QkP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), pos: UInt32(startPos),
                       ropeTheta: ropeTheta, eps: rmsEps, kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq))
-        enc.setComputePipelineState(pQkBat)
-        enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kBatBuf, offset: 0, index: 1)
-        enc.setBuffer(vBatBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
-        enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
-        enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
+        if kvInt8 {
+            enc.setComputePipelineState(pQkBatI8)
+            enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kBatBuf, offset: 0, index: 1)
+            enc.setBuffer(vBatBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
+            enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
+            enc.setBuffer(vCache, offset: 0, index: 6); enc.setBuffer(kScaleBuf, offset: 0, index: 7)
+            enc.setBuffer(vScaleBuf, offset: 0, index: 8); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 9)
+        } else {
+            enc.setComputePipelineState(pQkBat)
+            enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kBatBuf, offset: 0, index: 1)
+            enc.setBuffer(vBatBuf, offset: 0, index: 2); enc.setBuffer(lb, offset: oQNorm, index: 3)
+            enc.setBuffer(lb, offset: oKNorm, index: 4); enc.setBuffer(kCache, offset: 0, index: 5)
+            enc.setBuffer(vCache, offset: 0, index: 6); enc.setBytes(&qkp, length: MemoryLayout<QkP>.stride, index: 7)
+        }
         enc.dispatchThreadgroups(MTLSize(width: nHeads + nKv, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
 
         // 4) Batched Causal SIMD GQA Attention (32 * T simdgroups!)
         var ap = AttnP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), seqLen: UInt32(startPos),
                        kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq), scale: 1.0 / sqrt(Float(hd)), pad: 0)
-        enc.setComputePipelineState(pAttnBat)
-        enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
-        enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(attnBatBuf, offset: 0, index: 3)
-        enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 4)
+        if kvInt8 {
+            enc.setComputePipelineState(pAttnBatI8)
+            enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
+            enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(kScaleBuf, offset: 0, index: 3)
+            enc.setBuffer(vScaleBuf, offset: 0, index: 4); enc.setBuffer(attnBatBuf, offset: 0, index: 5)
+            enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 6)
+        } else {
+            enc.setComputePipelineState(pAttnBat)
+            enc.setBuffer(qBatBuf, offset: 0, index: 0); enc.setBuffer(kCache, offset: 0, index: 1)
+            enc.setBuffer(vCache, offset: 0, index: 2); enc.setBuffer(attnBatBuf, offset: 0, index: 3)
+            enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 4)
+        }
         enc.dispatchThreadgroups(MTLSize(width: nHeads, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
         // 5) O_proj AMX GEMM + residual add into hiddenBatBuf
@@ -4744,9 +5128,9 @@ if evalStdin {
 
 let tokBadge = bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab"
 print("============================================================================================")
-print("Flash3b-LUT MoE Engine v11 (Grouped-GQA + Top-P MoE + Multi-Token LUT Speculative + F3BM v1/v2/v3 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
-print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | %@ | Chunk: %d | Load: %.0f ms",
-             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, tokBadge, prefillChunkSize, loadMs))
+print("Flash3b-LUT MoE Engine v12.1 (TileMax-INT8-KV + Grouped-GQA + Top-P MoE + Multi-Token LUT Speculative + F3BM v1/v2/v3 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
+print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok %@ (%.0f MB) | %@ | Chunk: %d | Load: %.0f ms",
+             nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, kvInt8 ? "INT8" : "FP16", Double(kvBytesTotal)/1e6, tokBadge, prefillChunkSize, loadMs))
 print("============================================================================================")
 
 func compareLogits(_ a: [Float], _ b: [Float]) -> (cos: Double, meanErr: Double, maxErr: Double, top1: Bool, top5: Int) {
@@ -4815,7 +5199,7 @@ if benchCtx {
     print("\n[Long-Context Decode Sweep (8-Q-Grouped Split-KV GQA + GPU Argmax | routeP=\(String(format: "%.2f", routeP)) minK=\(minK))]:")
     // Warmup
     for s in 0..<16 { _ = stepToken(tokId: 100 + s, pos: s, runLM: true) }
-    for ctxP in [32, 256, 512, 1024, 2048] {
+    for ctxP in [32, 256, 512, 1024, 2048, 4096, 8192, 16384] {
         if ctxP >= maxSeq - 40 { continue }
         activeExpCntBuf.contents().assumingMemoryBound(to: UInt32.self)[0] = 0
         var w = 0.0, g = 0.0
