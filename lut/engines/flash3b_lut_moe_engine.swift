@@ -1304,6 +1304,162 @@ kernel void repack_lm_int8_to_int4(
     }
 }
 
+
+struct Q4MatP { uint out_f; uint in_f; uint T; uint add_res; };
+struct Q4QkvP { uint q_out; uint kv_out; uint in_f; uint pad; };
+
+kernel void q4_qkv_matvec(
+    device const float4* x4    [[buffer(0)]],
+    device const uint*   q_q4  [[buffer(1)]],
+    device const half*   q_sc  [[buffer(2)]],
+    device float*        out_q [[buffer(3)]],
+    device const uint*   k_q4  [[buffer(4)]],
+    device const half*   k_sc  [[buffer(5)]],
+    device float*        out_k [[buffer(6)]],
+    device const uint*   v_q4  [[buffer(7)]],
+    device const half*   v_sc  [[buffer(8)]],
+    device float*        out_v [[buffer(9)]],
+    constant Q4QkvP& p         [[buffer(10)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint q_tgs  = (p.q_out + 7u) >> 3;
+    uint kv_tgs = (p.kv_out + 7u) >> 3;
+    device const uint* w_q4;
+    device const half* w_sc;
+    device float* out_buf;
+    uint row, max_row;
+    if (tgid < q_tgs) {
+        w_q4 = q_q4; w_sc = q_sc; out_buf = out_q;
+        row = tgid * 8u + sg_id; max_row = p.q_out;
+    } else if (tgid < q_tgs + kv_tgs) {
+        w_q4 = k_q4; w_sc = k_sc; out_buf = out_k;
+        row = (tgid - q_tgs) * 8u + sg_id; max_row = p.kv_out;
+    } else {
+        w_q4 = v_q4; w_sc = v_sc; out_buf = out_v;
+        row = (tgid - q_tgs - kv_tgs) * 8u + sg_id; max_row = p.kv_out;
+    }
+    if (row >= max_row) return;
+    uint d8 = p.in_f >> 3, ng = p.in_f >> 5;
+    device const uint* rq = w_q4 + uint64_t(row) * d8;
+    device const half* rs = w_sc + uint64_t(row) * ng;
+    float acc = 0.0f;
+    for (uint j = lane; j < d8; j += 32u) {
+        uint pk = rq[j];
+        float sc = float(rs[j >> 2]);
+        float4 w0 = float4(float(int((pk >>  0) & 0xFu) - 8), float(int((pk >>  4) & 0xFu) - 8),
+                           float(int((pk >>  8) & 0xFu) - 8), float(int((pk >> 12) & 0xFu) - 8));
+        float4 w1 = float4(float(int((pk >> 16) & 0xFu) - 8), float(int((pk >> 20) & 0xFu) - 8),
+                           float(int((pk >> 24) & 0xFu) - 8), float(int((pk >> 28) & 0xFu) - 8));
+        acc += (dot(w0, x4[2u * j]) + dot(w1, x4[2u * j + 1u])) * sc;
+    }
+    float tot = simd_sum(acc);
+    if (lane == 0u) out_buf[row] = tot;
+}
+
+kernel void q4_matvec(
+    device const float4* x4   [[buffer(0)]],
+    device const uint*   w_q4 [[buffer(1)]],
+    device const half*   w_sc [[buffer(2)]],
+    device float*        out  [[buffer(3)]],
+    constant Q4MatP& p        [[buffer(4)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint row = tgid * 8u + sg_id;
+    if (row >= p.out_f) return;
+    uint d8 = p.in_f >> 3, ng = p.in_f >> 5;
+    device const uint* rq = w_q4 + uint64_t(row) * d8;
+    device const half* rs = w_sc + uint64_t(row) * ng;
+    float acc = 0.0f;
+    for (uint j = lane; j < d8; j += 32u) {
+        uint pk = rq[j];
+        float sc = float(rs[j >> 2]);
+        float4 w0 = float4(float(int((pk >>  0) & 0xFu) - 8), float(int((pk >>  4) & 0xFu) - 8),
+                           float(int((pk >>  8) & 0xFu) - 8), float(int((pk >> 12) & 0xFu) - 8));
+        float4 w1 = float4(float(int((pk >> 16) & 0xFu) - 8), float(int((pk >> 20) & 0xFu) - 8),
+                           float(int((pk >> 24) & 0xFu) - 8), float(int((pk >> 28) & 0xFu) - 8));
+        acc += (dot(w0, x4[2u * j]) + dot(w1, x4[2u * j + 1u])) * sc;
+    }
+    float tot = simd_sum(acc);
+    if (lane == 0u) {
+        if (p.add_res != 0u) out[row] += tot;
+        else out[row] = tot;
+    }
+}
+
+kernel void q4_gemm_batched(
+    device const float4* x4   [[buffer(0)]],
+    device const uint*   w_q4 [[buffer(1)]],
+    device const half*   w_sc [[buffer(2)]],
+    device float*        out  [[buffer(3)]],
+    constant Q4MatP& p        [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint row = tgid.x * 8u + sg_id;
+    uint t0  = tgid.y * 8u;
+    if (row >= p.out_f || t0 >= p.T) return;
+    uint nt = min(8u, p.T - t0);
+    uint d4 = p.in_f >> 2, d8 = p.in_f >> 3, ng = p.in_f >> 5;
+    device const uint* rq = w_q4 + uint64_t(row) * d8;
+    device const half* rs = w_sc + uint64_t(row) * ng;
+
+    float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (nt == 8u) {
+        device const float4* x0 = x4 + uint64_t(t0 + 0u) * d4;
+        device const float4* x1 = x4 + uint64_t(t0 + 1u) * d4;
+        device const float4* x2 = x4 + uint64_t(t0 + 2u) * d4;
+        device const float4* x3 = x4 + uint64_t(t0 + 3u) * d4;
+        device const float4* x4p = x4 + uint64_t(t0 + 4u) * d4;
+        device const float4* x5 = x4 + uint64_t(t0 + 5u) * d4;
+        device const float4* x6 = x4 + uint64_t(t0 + 6u) * d4;
+        device const float4* x7 = x4 + uint64_t(t0 + 7u) * d4;
+        for (uint j = lane; j < d8; j += 32u) {
+            uint pk = rq[j];
+            float sc = float(rs[j >> 2]);
+            float4 w0 = float4(float(int((pk >>  0) & 0xFu) - 8), float(int((pk >>  4) & 0xFu) - 8),
+                               float(int((pk >>  8) & 0xFu) - 8), float(int((pk >> 12) & 0xFu) - 8)) * sc;
+            float4 w1 = float4(float(int((pk >> 16) & 0xFu) - 8), float(int((pk >> 20) & 0xFu) - 8),
+                               float(int((pk >> 24) & 0xFu) - 8), float(int((pk >> 28) & 0xFu) - 8)) * sc;
+            uint j0 = 2u * j, j1 = j0 + 1u;
+            a[0] += dot(w0, x0[j0])  + dot(w1, x0[j1]);
+            a[1] += dot(w0, x1[j0])  + dot(w1, x1[j1]);
+            a[2] += dot(w0, x2[j0])  + dot(w1, x2[j1]);
+            a[3] += dot(w0, x3[j0])  + dot(w1, x3[j1]);
+            a[4] += dot(w0, x4p[j0]) + dot(w1, x4p[j1]);
+            a[5] += dot(w0, x5[j0])  + dot(w1, x5[j1]);
+            a[6] += dot(w0, x6[j0])  + dot(w1, x6[j1]);
+            a[7] += dot(w0, x7[j0])  + dot(w1, x7[j1]);
+        }
+    } else {
+        for (uint j = lane; j < d8; j += 32u) {
+            uint pk = rq[j];
+            float sc = float(rs[j >> 2]);
+            float4 w0 = float4(float(int((pk >>  0) & 0xFu) - 8), float(int((pk >>  4) & 0xFu) - 8),
+                               float(int((pk >>  8) & 0xFu) - 8), float(int((pk >> 12) & 0xFu) - 8)) * sc;
+            float4 w1 = float4(float(int((pk >> 16) & 0xFu) - 8), float(int((pk >> 20) & 0xFu) - 8),
+                               float(int((pk >> 24) & 0xFu) - 8), float(int((pk >> 28) & 0xFu) - 8)) * sc;
+            uint j0 = 2u * j, j1 = j0 + 1u;
+            for (uint ti = 0u; ti < nt; ++ti) {
+                device const float4* xt = x4 + uint64_t(t0 + ti) * d4;
+                a[ti] += dot(w0, xt[j0]) + dot(w1, xt[j1]);
+            }
+        }
+    }
+    for (uint ti = 0u; ti < nt; ++ti) {
+        float tot = simd_sum(a[ti]);
+        if (lane == 0u) {
+            uint64_t dst = uint64_t(t0 + ti) * p.out_f + row;
+            if (p.add_res != 0u) out[dst] += tot;
+            else out[dst] = tot;
+        }
+    }
+}
+
 kernel void lm_head_int4(
     device const float4* x4    [[buffer(0)]],
     device const uint*   w_q4  [[buffer(1)]], // 8 int4 nibbles per uint32
@@ -3550,7 +3706,10 @@ var overrideTopK = 0
 var routeP: Float = 1.0
 var minK: Int = 4
 var benchCtx = false
+struct Q4MatP { var outF, inF, T, addRes: UInt32 }
+struct Q4QkvP { var qOut, kvOut, inF, pad: UInt32 }
 var kvInt8 = false
+var attnInt4Path = ""
 var benchPrefill = 0
 var benchVerify = false
 var specK = 0
@@ -3599,6 +3758,7 @@ while iArg < args.count {
     else if flag == "--min_k" && iArg + 1 < args.count { minK = max(1, min(8, Int(args[iArg + 1]) ?? 4)); iArg += 2 }
     else if flag == "--bench_ctx" { benchCtx = true; iArg += 1 }
     else if flag == "--kv_int8" { kvInt8 = true; iArg += 1 }
+    else if flag == "--attn_int4" && iArg + 1 < args.count { attnInt4Path = args[iArg + 1]; iArg += 2 }
     else if flag == "--bench_tokens" && iArg + 1 < args.count { benchTokens = Int(args[iArg + 1]) ?? 128; iArg += 2 }
     else if flag == "--eval_stdin" { evalStdin = true; iArg += 1 }
     else if flag == "--tokenize_stdin" { tokenizeStdin = true; iArg += 1 }
@@ -3685,6 +3845,7 @@ let pLM = try mkP("lm_head_int8"), pLM4 = try mkP("lm_head_int4"), pRepackLM4 = 
 let pAttnGrp = try mkP("gqa_attn_grouped_sk"), pAttnGrpRed = try mkP("gqa_attn_grouped_reduce")
 let pQkI8 = try mkP("qknorm_rope_kv_i8"), pAttnGrpI8 = try mkP("gqa_attn_grouped_sk_i8")
 let pQkBatI8 = try mkP("qknorm_rope_kv_batched_i8"), pAttnBatI8 = try mkP("gqa_attn_simd_batched_i8")
+let pQ4Qkv = try mkP("q4_qkv_matvec"), pQ4Mv = try mkP("q4_matvec"), pQ4Gemm = try mkP("q4_gemm_batched")
 let pArgmax1 = try mkP("argmax_f32_stage1"), pArgmax2 = try mkP("argmax_f32_stage2")
 let pLMBat = try mkP("lm_head_int8_batched"), pLM4Bat = try mkP("lm_head_int4_batched")
 
@@ -3791,6 +3952,43 @@ let vCache    = dev.makeBuffer(length: nL * maxSeq * kvOut * kvElemBytes, option
 let kScaleBuf = dev.makeBuffer(length: kvScaleBytes, options: .storageModeShared)!
 let vScaleBuf = dev.makeBuffer(length: kvScaleBytes, options: .storageModeShared)!
 
+let attnQ4Buf: MTLBuffer?
+var attnQ4LayerStride = 0
+var attnQ4OffQQ = 0, attnQ4OffQS = 0, attnQ4OffKQ = 0, attnQ4OffKS = 0
+var attnQ4OffVQ = 0, attnQ4OffVS = 0, attnQ4OffOQ = 0, attnQ4OffOS = 0
+if !attnInt4Path.isEmpty {
+    let afd = open(attnInt4Path, O_RDONLY)
+    guard afd >= 0 else { fatalError("Failed to open --attn_int4 sidecar: \(attnInt4Path)") }
+    var ast = stat()
+    fstat(afd, &ast)
+    let afSize = Int(ast.st_size)
+    let aPs = Int(getpagesize())
+    let aAligned = ((afSize + aPs - 1) / aPs) * aPs
+    let aPtr = mmap(nil, aAligned, PROT_READ, MAP_PRIVATE, afd, 0)
+    guard aPtr != MAP_FAILED, let aBase = aPtr else { fatalError("mmap failed for --attn_int4 sidecar") }
+    let hdr = aBase.assumingMemoryBound(to: UInt32.self)
+    // Magic "F3AQ" little-endian = 0x51413346
+    guard hdr[0] == 0x51413346, hdr[1] == 1, Int(hdr[2]) == nL, Int(hdr[3]) == d, Int(hdr[4]) == qOut, Int(hdr[5]) == kvOut, Int(hdr[6]) == 32 else {
+        fatalError("Invalid F3AQ sidecar header or dimension mismatch")
+    }
+    attnQ4LayerStride = Int(hdr[7])
+    let qQ = qOut * (d / 2), qS = qOut * (d / 32) * 2
+    let kQ = kvOut * (d / 2), kS = kvOut * (d / 32) * 2
+    let oQ = d * (qOut / 2)
+    attnQ4OffQQ = 0
+    attnQ4OffQS = qQ
+    attnQ4OffKQ = attnQ4OffQS + qS
+    attnQ4OffKS = attnQ4OffKQ + kQ
+    attnQ4OffVQ = attnQ4OffKS + kS
+    attnQ4OffVS = attnQ4OffVQ + kQ
+    attnQ4OffOQ = attnQ4OffVS + kS
+    attnQ4OffOS = attnQ4OffOQ + oQ
+    attnQ4Buf = dev.makeBuffer(bytesNoCopy: aBase, length: aAligned, options: .storageModeShared, deallocator: nil)!
+} else {
+    attnQ4Buf = nil
+}
+
+
 // Batched Prefill Scratch Buffers (MAX_CHUNK = 64)
 let tokIdsBatBuf = dev.makeBuffer(length: MAX_CHUNK * 4, options: .storageModeShared)!
 let hiddenBatBuf = dev.makeBuffer(length: MAX_CHUNK * d * 4, options: .storageModeShared)!
@@ -3848,20 +4046,33 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(normBuf, offset: 0, index: 2); enc.setBytes(&np, length: MemoryLayout<NormP>.stride, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        enc.setComputePipelineState(pBuild3)
-        enc.setBuffer(normBuf, offset: 0, index: 0)
-        enc.setBuffer(lb, offset: oQIx, index: 1); enc.setBuffer(lb, offset: oQCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
-        enc.setBuffer(lb, offset: oKIx, index: 4); enc.setBuffer(lb, offset: oKCb, index: 5); enc.setBuffer(lutB, offset: 0, index: 6)
-        enc.setBuffer(lb, offset: oVIx, index: 7); enc.setBuffer(lb, offset: oVCb, index: 8); enc.setBuffer(lutC, offset: 0, index: 9)
-        enc.setBytes(&bpD, length: MemoryLayout<BuildP>.stride, index: 10)
-        enc.dispatchThreadgroups(MTLSize(width: d/32, height: 2, depth: 3), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if let ab = attnQ4Buf {
+            let lBase = 256 + l * attnQ4LayerStride
+            var q4qkv = Q4QkvP(qOut: UInt32(qOut), kvOut: UInt32(kvOut), inF: UInt32(d), pad: 0)
+            enc.setComputePipelineState(pQ4Qkv)
+            enc.setBuffer(normBuf, offset: 0, index: 0)
+            enc.setBuffer(ab, offset: lBase + attnQ4OffQQ, index: 1); enc.setBuffer(ab, offset: lBase + attnQ4OffQS, index: 2); enc.setBuffer(qBuf, offset: 0, index: 3)
+            enc.setBuffer(ab, offset: lBase + attnQ4OffKQ, index: 4); enc.setBuffer(ab, offset: lBase + attnQ4OffKS, index: 5); enc.setBuffer(kBuf, offset: 0, index: 6)
+            enc.setBuffer(ab, offset: lBase + attnQ4OffVQ, index: 7); enc.setBuffer(ab, offset: lBase + attnQ4OffVS, index: 8); enc.setBuffer(vBuf, offset: 0, index: 9)
+            enc.setBytes(&q4qkv, length: MemoryLayout<Q4QkvP>.stride, index: 10)
+            let q4QkvTGs = (qOut + 7) / 8 + 2 * ((kvOut + 7) / 8)
+            enc.dispatchThreadgroups(MTLSize(width: q4QkvTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else {
+            enc.setComputePipelineState(pBuild3)
+            enc.setBuffer(normBuf, offset: 0, index: 0)
+            enc.setBuffer(lb, offset: oQIx, index: 1); enc.setBuffer(lb, offset: oQCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
+            enc.setBuffer(lb, offset: oKIx, index: 4); enc.setBuffer(lb, offset: oKCb, index: 5); enc.setBuffer(lutB, offset: 0, index: 6)
+            enc.setBuffer(lb, offset: oVIx, index: 7); enc.setBuffer(lb, offset: oVCb, index: 8); enc.setBuffer(lutC, offset: 0, index: 9)
+            enc.setBytes(&bpD, length: MemoryLayout<BuildP>.stride, index: 10)
+            enc.dispatchThreadgroups(MTLSize(width: d/32, height: 2, depth: 3), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        enc.setComputePipelineState(pQkv)
-        enc.setBuffer(lb, offset: oQCodes, index: 0); enc.setBuffer(lutA, offset: 0, index: 1); enc.setBuffer(lb, offset: oQAo, index: 2); enc.setBuffer(qBuf, offset: 0, index: 3)
-        enc.setBuffer(lb, offset: oKCodes, index: 4); enc.setBuffer(lutB, offset: 0, index: 5); enc.setBuffer(lb, offset: oKAo, index: 6); enc.setBuffer(kBuf, offset: 0, index: 7)
-        enc.setBuffer(lb, offset: oVCodes, index: 8); enc.setBuffer(lutC, offset: 0, index: 9); enc.setBuffer(lb, offset: oVAo, index: 10); enc.setBuffer(vBuf, offset: 0, index: 11)
-        enc.setBytes(&qkvp, length: MemoryLayout<QkvP>.stride, index: 12)
-        enc.dispatchThreadgroups(MTLSize(width: qkvTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.setComputePipelineState(pQkv)
+            enc.setBuffer(lb, offset: oQCodes, index: 0); enc.setBuffer(lutA, offset: 0, index: 1); enc.setBuffer(lb, offset: oQAo, index: 2); enc.setBuffer(qBuf, offset: 0, index: 3)
+            enc.setBuffer(lb, offset: oKCodes, index: 4); enc.setBuffer(lutB, offset: 0, index: 5); enc.setBuffer(lb, offset: oKAo, index: 6); enc.setBuffer(kBuf, offset: 0, index: 7)
+            enc.setBuffer(lb, offset: oVCodes, index: 8); enc.setBuffer(lutC, offset: 0, index: 9); enc.setBuffer(lb, offset: oVAo, index: 10); enc.setBuffer(vBuf, offset: 0, index: 11)
+            enc.setBytes(&qkvp, length: MemoryLayout<QkvP>.stride, index: 12)
+            enc.dispatchThreadgroups(MTLSize(width: qkvTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
 
         var qkp = QkP(nHeads: UInt32(nHeads), nKv: UInt32(nKv), hd: UInt32(hd), pos: UInt32(pos),
                       ropeTheta: ropeTheta, eps: rmsEps, kvLayerOff: UInt32(l * maxSeq), kvMaxSeq: UInt32(maxSeq))
@@ -3907,19 +4118,30 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
             enc.dispatchThreadgroups(MTLSize(width: nHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
 
-        enc.setComputePipelineState(pBuild)
-        enc.setBuffer(attnOutBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOIx, index: 1)
-        enc.setBuffer(lb, offset: oOCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
-        enc.setBytes(&bpQ, length: MemoryLayout<BuildP>.stride, index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: qOut/32, height: 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        enc.setComputePipelineState(pMv)
-        enc.setBuffer(lb, offset: oOCodes, index: 0); enc.setBuffer(lutA, offset: 0, index: 1)
-        enc.setBuffer(partsBuf, offset: 0, index: 2); enc.setBytes(&mpO, length: MemoryLayout<MvP>.stride, index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: (d+127)/128, height: 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-        enc.setComputePipelineState(pRed)
-        enc.setBuffer(partsBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOAo, index: 1)
-        enc.setBuffer(hiddenBuf, offset: 0, index: 2); enc.setBytes(&rpO, length: MemoryLayout<RedP>.stride, index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: (d+255)/256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if let ab = attnQ4Buf {
+            let lBase = 256 + l * attnQ4LayerStride
+            var q4o = Q4MatP(outF: UInt32(d), inF: UInt32(qOut), T: 1, addRes: 1)
+            enc.setComputePipelineState(pQ4Mv)
+            enc.setBuffer(attnOutBuf, offset: 0, index: 0)
+            enc.setBuffer(ab, offset: lBase + attnQ4OffOQ, index: 1); enc.setBuffer(ab, offset: lBase + attnQ4OffOS, index: 2)
+            enc.setBuffer(hiddenBuf, offset: 0, index: 3)
+            enc.setBytes(&q4o, length: MemoryLayout<Q4MatP>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (d + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else {
+            enc.setComputePipelineState(pBuild)
+            enc.setBuffer(attnOutBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOIx, index: 1)
+            enc.setBuffer(lb, offset: oOCb, index: 2); enc.setBuffer(lutA, offset: 0, index: 3)
+            enc.setBytes(&bpQ, length: MemoryLayout<BuildP>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: qOut/32, height: 2, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.setComputePipelineState(pMv)
+            enc.setBuffer(lb, offset: oOCodes, index: 0); enc.setBuffer(lutA, offset: 0, index: 1)
+            enc.setBuffer(partsBuf, offset: 0, index: 2); enc.setBytes(&mpO, length: MemoryLayout<MvP>.stride, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: (d+127)/128, height: 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.setComputePipelineState(pRed)
+            enc.setBuffer(partsBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOAo, index: 1)
+            enc.setBuffer(hiddenBuf, offset: 0, index: 2); enc.setBytes(&rpO, length: MemoryLayout<RedP>.stride, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: (d+255)/256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
 
         enc.setComputePipelineState(pNorm)
         enc.setBuffer(hiddenBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oPostNorm, index: 1)
@@ -4063,7 +4285,22 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool, runAl
                 enc.dispatchThreadgroups(MTLSize(width: (outF + 31)/32, height: nTiles32, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             }
         }
-        if useSmallT {
+        if let ab = attnQ4Buf {
+            let lBase = 256 + l * attnQ4LayerStride
+            let ty = (T + 7) / 8
+            func runQ4Bat(_ xBuf: MTLBuffer, _ qOff: Int, _ sOff: Int, _ outBuf: MTLBuffer, _ outF: Int, _ inF: Int, _ addRes: UInt32) {
+                var mp = Q4MatP(outF: UInt32(outF), inF: UInt32(inF), T: UInt32(T), addRes: addRes)
+                enc.setComputePipelineState(pQ4Gemm)
+                enc.setBuffer(xBuf, offset: 0, index: 0)
+                enc.setBuffer(ab, offset: lBase + qOff, index: 1); enc.setBuffer(ab, offset: lBase + sOff, index: 2)
+                enc.setBuffer(outBuf, offset: 0, index: 3)
+                enc.setBytes(&mp, length: MemoryLayout<Q4MatP>.stride, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: (outF + 7) / 8, height: ty, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            runQ4Bat(normBatBuf, attnQ4OffQQ, attnQ4OffQS, qBatBuf, qOut, d, 0)
+            runQ4Bat(normBatBuf, attnQ4OffKQ, attnQ4OffKS, kBatBuf, kvOut, d, 0)
+            runQ4Bat(normBatBuf, attnQ4OffVQ, attnQ4OffVS, vBatBuf, kvOut, d, 0)
+        } else if useSmallT {
             var bbpD = BuildBatP(inF: UInt32(d), nc: UInt32(d/8), T: UInt32(T), pad: 0)
             enc.setComputePipelineState(pBuild3Bat)
             enc.setBuffer(normBatBuf, offset: 0, index: 0)
@@ -4122,8 +4359,18 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool, runAl
         }
         enc.dispatchThreadgroups(MTLSize(width: nHeads, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-        // 5) O_proj AMX GEMM + residual add into hiddenBatBuf
-        if useSmallT {
+        // 5) O_proj GEMM + residual add into hiddenBatBuf
+        if let ab = attnQ4Buf {
+            let lBase = 256 + l * attnQ4LayerStride
+            let ty = (T + 7) / 8
+            var mpO = Q4MatP(outF: UInt32(d), inF: UInt32(qOut), T: UInt32(T), addRes: 1)
+            enc.setComputePipelineState(pQ4Gemm)
+            enc.setBuffer(attnBatBuf, offset: 0, index: 0)
+            enc.setBuffer(ab, offset: lBase + attnQ4OffOQ, index: 1); enc.setBuffer(ab, offset: lBase + attnQ4OffOS, index: 2)
+            enc.setBuffer(hiddenBatBuf, offset: 0, index: 3)
+            enc.setBytes(&mpO, length: MemoryLayout<Q4MatP>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (d + 7) / 8, height: ty, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else if useSmallT {
             var bbpQ = BuildBatP(inF: UInt32(qOut), nc: UInt32(qOut/8), T: UInt32(T), pad: 0)
             enc.setComputePipelineState(pBuildBat)
             enc.setBuffer(attnBatBuf, offset: 0, index: 0); enc.setBuffer(lb, offset: oOIx, index: 1)
@@ -5126,9 +5373,9 @@ if evalStdin {
     exit(0)
 }
 
-let tokBadge = bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab"
+let tokBadge = (bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab") + (attnQ4Buf != nil ? " | Attn:INT4" : "")
 print("============================================================================================")
-print("Flash3b-LUT MoE Engine v12.1 (TileMax-INT8-KV + Grouped-GQA + Top-P MoE + Multi-Token LUT Speculative + F3BM v1/v2/v3 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
+print("Flash3b-LUT MoE Engine v13 (Attn-INT4 + TileMax-INT8-KV + Grouped-GQA + Top-P MoE + Multi-Token LUT Speculative + F3BM v1/v2/v3 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
 print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok %@ (%.0f MB) | %@ | Chunk: %d | Load: %.0f ms",
              nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, kvInt8 ? "INT8" : "FP16", Double(kvBytesTotal)/1e6, tokBadge, prefillChunkSize, loadMs))
 print("============================================================================================")
