@@ -634,6 +634,224 @@ kernel void moe_down_l1_1cb(
     parts8[slot * p.out_f + r] = acc * float(d_ao[uint64_t(eid) * p.out_f + r]) * ewts[slot];
 }
 
+// ============================================================================
+// F3BM v3: 1.50 b/w (8+4-bit Asymmetric Split-Codebook) MoE Decode Kernels
+// ============================================================================
+
+inline half lut4_15b_h(device const half* l0, threadgroup const half* l1, uint pk0, uint pk1) {
+    return ((l0[         pk0        & 0xFFu] + l1[        pk1        & 0xFu])
+          + (l0[256u + ((pk0 >>  8) & 0xFFu)] + l1[16u + ((pk1 >>  4) & 0xFu)]))
+         + ((l0[512u + ((pk0 >> 16) & 0xFFu)] + l1[32u + ((pk1 >>  8) & 0xFu)])
+          + (l0[768u + ((pk0 >> 24) & 0xFFu)] + l1[48u + ((pk1 >> 12) & 0xFu)]));
+}
+
+kernel void build_lut_2_15b(
+    device const float4* x4   [[buffer(0)]],
+    device const half4*  ix0  [[buffer(1)]], device const half4* cb0 [[buffer(2)]], device half* lut0 [[buffer(3)]],
+    device const half4*  ix1  [[buffer(4)]], device const half4* cb1 [[buffer(5)]], device half* lut1 [[buffer(6)]],
+    constant BuildP& p        [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup half4 xs[8];
+    uint c4 = tgid.x, which = tgid.z;
+    device const half4* ix  = (which == 0u) ? ix0  : ix1;
+    device const half4* cb  = (which == 0u) ? cb0  : cb1;
+    device half*        lut = (which == 0u) ? lut0 : lut1;
+    if (tid < 8u) { uint i4 = c4 * 8u + tid; xs[tid] = half4(x4[i4] * float4(ix[i4])); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint ci = tid * 2u;
+    half4 k0 = cb[ci], k1 = cb[ci + 1u];
+    uint base0 = c4 * 1024u + tid;
+    lut[base0 +   0u] = dot(xs[0], k0) + dot(xs[1], k1);
+    lut[base0 + 256u] = dot(xs[2], k0) + dot(xs[3], k1);
+    lut[base0 + 512u] = dot(xs[4], k0) + dot(xs[5], k1);
+    lut[base0 + 768u] = dot(xs[6], k0) + dot(xs[7], k1);
+    if (tid < 16u) {
+        uint ci1 = (256u + tid) * 2u;
+        half4 r0 = cb[ci1], r1 = cb[ci1 + 1u];
+        uint base1 = p.nc * 256u + c4 * 64u + tid;
+        lut[base1 +  0u] = dot(xs[0], r0) + dot(xs[1], r1);
+        lut[base1 + 16u] = dot(xs[2], r0) + dot(xs[3], r1);
+        lut[base1 + 32u] = dot(xs[4], r0) + dot(xs[5], r1);
+        lut[base1 + 48u] = dot(xs[6], r0) + dot(xs[7], r1);
+    }
+}
+
+kernel void build_lut_moe_down_15b(
+    device const float4* x8   [[buffer(0)]],
+    device const half4*  ix4  [[buffer(1)]],
+    device const half4*  cb4  [[buffer(2)]],
+    device const uint*   eids [[buffer(3)]],
+    device half*         lut8 [[buffer(4)]],
+    constant BuildP& p        [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup half4 xs[8];
+    uint c4 = tgid.x, slot = tgid.z;
+    uint eid = eids[slot];
+    uint in_f4 = p.in_f >> 2;
+    if (tid < 8u) {
+        uint i4 = c4 * 8u + tid;
+        xs[tid] = half4(x8[slot * in_f4 + i4] * float4(ix4[eid * in_f4 + i4]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint64_t e_cb_base = uint64_t(eid) * 544u; // 272 centroids x 2 half4
+    uint64_t ci = e_cb_base + tid * 2u;
+    half4 k0 = cb4[ci], k1 = cb4[ci + 1u];
+    uint slot_base = slot * 32768u;
+    uint base0 = slot_base + c4 * 1024u + tid;
+    lut8[base0 +   0u] = dot(xs[0], k0) + dot(xs[1], k1);
+    lut8[base0 + 256u] = dot(xs[2], k0) + dot(xs[3], k1);
+    lut8[base0 + 512u] = dot(xs[4], k0) + dot(xs[5], k1);
+    lut8[base0 + 768u] = dot(xs[6], k0) + dot(xs[7], k1);
+    if (tid < 16u) {
+        uint64_t ci1 = e_cb_base + (256u + tid) * 2u;
+        half4 r0 = cb4[ci1], r1 = cb4[ci1 + 1u];
+        uint base1 = slot_base + p.nc * 256u + c4 * 64u + tid;
+        lut8[base1 +  0u] = dot(xs[0], r0) + dot(xs[1], r1);
+        lut8[base1 + 16u] = dot(xs[2], r0) + dot(xs[3], r1);
+        lut8[base1 + 32u] = dot(xs[4], r0) + dot(xs[5], r1);
+        lut8[base1 + 48u] = dot(xs[6], r0) + dot(xs[7], r1);
+    }
+}
+
+// 1.50 b/w Split-Loop Gate+Up+SwiGLU: 128 KB lut0 in L1 + 8 KB lut1 pinned in SRAM!
+kernel void moe_gate_up_swiglu_15b(
+    device const uint*   g_c0    [[buffer(0)]],
+    device const uint*   u_c0    [[buffer(1)]],
+    device const half*   g_lut   [[buffer(2)]],
+    device const half*   u_lut   [[buffer(3)]],
+    device const half*   g_ao    [[buffer(4)]],
+    device const half*   u_ao    [[buffer(5)]],
+    device const uint*   eids    [[buffer(6)]],
+    device float*        h_mid   [[buffer(7)]],
+    constant MoeGUP& p           [[buffer(8)]],
+    device const ushort* g_c1    [[buffer(9)]],
+    device const ushort* u_c1    [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup half s_lut1[4096]; // 8 KB for 256 chunks x 16 entries
+    uint r = tgid.x * 64u + tid;
+    bool active = (r < p.inter);
+    uint slot = tgid.y;
+    uint eid = eids[slot];
+    uint n1_h4 = p.nc4 * 16u;
+
+    // Load Gate 8 KB lut1 into SRAM
+    device const half4* gl1_src = (device const half4*)(g_lut + p.nc4 * 1024u);
+    threadgroup half4*  sl1_dst = (threadgroup half4*)s_lut1;
+    for (uint i = tid; i < n1_h4; i += 64u) sl1_dst[i] = gl1_src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float ga = 0.0f;
+    if (active) {
+        device const uint*   gc0 = g_c0 + uint64_t(eid) * p.exp_stride_u2;
+        device const ushort* gc1 = g_c1 + uint64_t(eid) * p.exp_stride_u2;
+        uint g = 0;
+        for (; g + 3u < p.nc4; g += 4u) {
+            uint64_t o0 = uint64_t(g + 0u) * p.inter + r;
+            uint64_t o1 = uint64_t(g + 1u) * p.inter + r;
+            uint64_t o2 = uint64_t(g + 2u) * p.inter + r;
+            uint64_t o3 = uint64_t(g + 3u) * p.inter + r;
+            uint p0 = gc0[o0], p1 = gc0[o1], p2 = gc0[o2], p3 = gc0[o3];
+            uint q0 = uint(gc1[o0]), q1 = uint(gc1[o1]), q2 = uint(gc1[o2]), q3 = uint(gc1[o3]);
+            device const half*      l0 = g_lut  + g * 1024u;
+            threadgroup const half* l1 = s_lut1 + g * 64u;
+            ga += float((lut4_15b_h(l0, l1, p0, q0) + lut4_15b_h(l0 + 1024u, l1 + 64u, p1, q1))
+                      + (lut4_15b_h(l0 + 2048u, l1 + 128u, p2, q2) + lut4_15b_h(l0 + 3072u, l1 + 192u, p3, q3)));
+        }
+        for (; g < p.nc4; ++g) {
+            uint64_t og = uint64_t(g) * p.inter + r;
+            ga += float(lut4_15b_h(g_lut + g * 1024u, s_lut1 + g * 64u, gc0[og], uint(gc1[og])));
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Load Up 8 KB lut1 into the same SRAM buffer
+    device const half4* ul1_src = (device const half4*)(u_lut + p.nc4 * 1024u);
+    for (uint i = tid; i < n1_h4; i += 64u) sl1_dst[i] = ul1_src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active) {
+        device const uint*   uc0 = u_c0 + uint64_t(eid) * p.exp_stride_u2;
+        device const ushort* uc1 = u_c1 + uint64_t(eid) * p.exp_stride_u2;
+        float ua = 0.0f;
+        uint g = 0;
+        for (; g + 3u < p.nc4; g += 4u) {
+            uint64_t o0 = uint64_t(g + 0u) * p.inter + r;
+            uint64_t o1 = uint64_t(g + 1u) * p.inter + r;
+            uint64_t o2 = uint64_t(g + 2u) * p.inter + r;
+            uint64_t o3 = uint64_t(g + 3u) * p.inter + r;
+            uint p0 = uc0[o0], p1 = uc0[o1], p2 = uc0[o2], p3 = uc0[o3];
+            uint q0 = uint(uc1[o0]), q1 = uint(uc1[o1]), q2 = uint(uc1[o2]), q3 = uint(uc1[o3]);
+            device const half*      l0 = u_lut  + g * 1024u;
+            threadgroup const half* l1 = s_lut1 + g * 64u;
+            ua += float((lut4_15b_h(l0, l1, p0, q0) + lut4_15b_h(l0 + 1024u, l1 + 64u, p1, q1))
+                      + (lut4_15b_h(l0 + 2048u, l1 + 128u, p2, q2) + lut4_15b_h(l0 + 3072u, l1 + 192u, p3, q3)));
+        }
+        for (; g < p.nc4; ++g) {
+            uint64_t og = uint64_t(g) * p.inter + r;
+            ua += float(lut4_15b_h(u_lut + g * 1024u, s_lut1 + g * 64u, uc0[og], uint(uc1[og])));
+        }
+        ga *= float(g_ao[uint64_t(eid) * p.inter + r]);
+        ua *= float(u_ao[uint64_t(eid) * p.inter + r]);
+        h_mid[slot * p.inter + r] = (ga / (1.0f + exp(-ga))) * ua;
+    }
+}
+
+// 1.50 b/w MoE Down: 48 KB lut0 in L1 + 3 KB lut1 pinned in SRAM!
+kernel void moe_down_l1_15b(
+    device const uint*   d_c0    [[buffer(0)]],
+    device const half*   d_lut8  [[buffer(1)]],
+    device const half*   d_ao    [[buffer(2)]],
+    device const uint*   eids    [[buffer(3)]],
+    device const float*  ewts    [[buffer(4)]],
+    device float*        parts8  [[buffer(5)]],
+    constant MoeDnP& p           [[buffer(6)]],
+    device const ushort* d_c1    [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup half s_lut1[1536]; // 3 KB for 96 chunks x 16 entries
+    uint r = tgid.x * 128u + tid;
+    bool active = (r < p.out_f);
+    uint slot = tgid.y;
+    uint eid = eids[slot];
+    device const half* dl0 = d_lut8 + slot * 32768u;
+    device const half4* dl1_src = (device const half4*)(dl0 + p.nc4 * 1024u);
+    threadgroup half4*  sl1_dst = (threadgroup half4*)s_lut1;
+    uint n1_h4 = p.nc4 * 16u; // 24 * 16 = 384 half4s
+    for (uint i = tid; i < n1_h4; i += 128u) sl1_dst[i] = dl1_src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!active) return;
+    device const uint*   dc0 = d_c0 + uint64_t(eid) * p.exp_stride_u2;
+    device const ushort* dc1 = d_c1 + uint64_t(eid) * p.exp_stride_u2;
+    float acc = 0.0f;
+    uint g = 0;
+    for (; g + 3u < p.nc4; g += 4u) {
+        uint64_t o0 = uint64_t(g + 0u) * p.out_f + r;
+        uint64_t o1 = uint64_t(g + 1u) * p.out_f + r;
+        uint64_t o2 = uint64_t(g + 2u) * p.out_f + r;
+        uint64_t o3 = uint64_t(g + 3u) * p.out_f + r;
+        uint p0 = dc0[o0], p1 = dc0[o1], p2 = dc0[o2], p3 = dc0[o3];
+        uint q0 = uint(dc1[o0]), q1 = uint(dc1[o1]), q2 = uint(dc1[o2]), q3 = uint(dc1[o3]);
+        device const half*      l0 = dl0    + g * 1024u;
+        threadgroup const half* l1 = s_lut1 + g * 64u;
+        acc += float((lut4_15b_h(l0, l1, p0, q0) + lut4_15b_h(l0 + 1024u, l1 + 64u, p1, q1))
+                   + (lut4_15b_h(l0 + 2048u, l1 + 128u, p2, q2) + lut4_15b_h(l0 + 3072u, l1 + 192u, p3, q3)));
+    }
+    for (; g < p.nc4; ++g) {
+        uint64_t og = uint64_t(g) * p.out_f + r;
+        acc += float(lut4_15b_h(dl0 + g * 1024u, s_lut1 + g * 64u, dc0[og], uint(dc1[og])));
+    }
+    parts8[slot * p.out_f + r] = acc * float(d_ao[uint64_t(eid) * p.out_f + r]) * ewts[slot];
+}
+
+
 
 kernel void moe_sum8_residual(
     device const float* parts8 [[buffer(0)]],
@@ -1536,6 +1754,216 @@ kernel void moe_down_amx_32x32_1cb(
     }
 }
 
+// F3BM v3: 1.50 b/w (8+4-bit) AMX BM=32 BN=32 MoE Gate/Up (4.35 KB cb4)
+kernel void moe_gu_amx_32x32_15b(
+    device const uint*   codes0     [[buffer(0)]],
+    device const half4*  cb4        [[buffer(1)]],
+    device const half*   ao         [[buffer(2)]],
+    device const half4*  xh4        [[buffer(3)]],
+    device const float*  xsc        [[buffer(4)]],
+    device const uint*   exp_count  [[buffer(5)]],
+    device const uint*   exp_offset [[buffer(6)]],
+    device const uint*   sorted_tok [[buffer(7)]],
+    device float*        h_mid      [[buffer(8)]],
+    constant MoeBmP& p              [[buffer(9)]],
+    device const ushort* codes1     [[buffer(10)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint eid = tgid.y;
+    uint cnt = exp_count[eid];
+    if (cnt == 0u) return;
+
+    threadgroup uint s_shared[1088]; // 4.35 KB: 272 centroids (544 half4), then 32x32 float s_out
+    threadgroup half s_W[32 * 36];
+    threadgroup half s_X[32 * 36];
+
+    uint row_base = tgid.x * 32u;
+    uint exp_off  = exp_offset[eid];
+    uint in_f4    = p.in_f >> 2;
+    uint r_load   = row_base + lane;
+    uint sg_r     = sg_id >> 1;
+    uint sg_c     = sg_id & 1u;
+    uint k4       = tid & 7u;
+    uint t0       = tid >> 3;
+    device const uint*   ec0 = codes0 + uint64_t(eid) * p.exp_stride_u2;
+    device const ushort* ec1 = codes1 + uint64_t(eid) * p.exp_stride_u2;
+
+    for (uint t_start = 0; t_start < cnt; t_start += 32u) {
+        threadgroup half4* s_cb = (threadgroup half4*)s_shared;
+        for (uint i = tid; i < 544u; i += 128u) s_cb[i] = cb4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        uint sl0 = t_start + t0, sl1 = t_start + t0 + 16u;
+        bool v0 = (sl0 < cnt), v1 = (sl1 < cnt);
+        uint tok0 = v0 ? sorted_tok[exp_off + sl0] : 0u;
+        uint tok1 = v1 ? sorted_tok[exp_off + sl1] : 0u;
+
+        for (uint g = 0; g < p.nc4; ++g) {
+            uint64_t off = uint64_t(g) * p.out_f + r_load;
+            uint pk0 = (r_load < p.out_f) ? ec0[off] : 0u;
+            uint pk1 = (r_load < p.out_f) ? uint(ec1[off]) : 0u;
+            uint c0 = (pk0 >> (sg_id * 8u)) & 0xFFu;
+            uint c1 = (pk1 >> (sg_id * 4u)) & 0xFu;
+            threadgroup half4* wdst = (threadgroup half4*)(s_W + lane * 36u + sg_id * 8u);
+            wdst[0] = s_cb[c0 * 2u]      + s_cb[(256u + c1) * 2u];
+            wdst[1] = s_cb[c0 * 2u + 1u] + s_cb[(256u + c1) * 2u + 1u];
+
+            ((threadgroup half4*)(s_X + t0 * 36u))[k4]         = v0 ? xh4[uint64_t(tok0) * in_f4 + g * 8u + k4] : half4(0.0h);
+            ((threadgroup half4*)(s_X + (t0 + 16u) * 36u))[k4] = v1 ? xh4[uint64_t(tok1) * in_f4 + g * 8u + k4] : half4(0.0h);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, s_W + (sg_r * 16u + 0u) * 36u + kk, 36);
+                simdgroup_load(a1, s_W + (sg_r * 16u + 8u) * 36u + kk, 36);
+                simdgroup_load(b0, s_X + (sg_c * 16u + 0u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_load(b1, s_X + (sg_c * 16u + 8u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* s_out = (threadgroup float*)s_shared;
+        simdgroup_store(acc00, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc01, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 8u), 32);
+        simdgroup_store(acc10, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc11, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 8u), 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_load < p.out_f) {
+            float ao_v = float(ao[uint64_t(eid) * p.out_f + r_load]);
+            for (uint n_loc = sg_id; n_loc < 32u; n_loc += 4u) {
+                uint sl = t_start + n_loc;
+                if (sl < cnt) {
+                    uint tok = sorted_tok[exp_off + sl];
+                    float val = s_out[lane * 32u + n_loc] * ao_v * xsc[tok];
+                    uint64_t dst = uint64_t(exp_off + sl) * p.out_f + r_load;
+                    if (p.mode == 0u) {
+                        h_mid[dst] = val;
+                    } else {
+                        float gv = h_mid[dst];
+                        h_mid[dst] = (gv / (1.0f + exp(-gv))) * val;
+                    }
+                }
+            }
+        }
+        if (t_start + 32u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// F3BM v3: 1.50 b/w (8+4-bit) AMX BM=32 BN=32 MoE Down (per-expert 4.35 KB cb4)
+kernel void moe_down_amx_32x32_15b(
+    device const uint*   d_c0       [[buffer(0)]],
+    device const half4*  d_cb4      [[buffer(1)]],
+    device const half*   d_ao       [[buffer(2)]],
+    device const half4*  hm_h4      [[buffer(3)]],
+    device const float*  hm_sc      [[buffer(4)]],
+    device const uint*   exp_count  [[buffer(5)]],
+    device const uint*   exp_offset [[buffer(6)]],
+    device const float*  sorted_wt  [[buffer(7)]],
+    device float*        dn_out     [[buffer(8)]],
+    constant MoeBmP& p              [[buffer(9)]],
+    device const ushort* d_c1       [[buffer(10)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint  tid   [[thread_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint eid = tgid.y;
+    uint cnt = exp_count[eid];
+    if (cnt == 0u) return;
+
+    threadgroup uint s_shared[1088];
+    threadgroup half s_W[32 * 36];
+    threadgroup half s_X[32 * 36];
+
+    uint row_base = tgid.x * 32u;
+    uint exp_off  = exp_offset[eid];
+    uint in_f4    = p.in_f >> 2;
+    uint r_load   = row_base + lane;
+    uint sg_r     = sg_id >> 1;
+    uint sg_c     = sg_id & 1u;
+    uint k4       = tid & 7u;
+    uint t0       = tid >> 3;
+    device const uint*   dc0   = d_c0  + uint64_t(eid) * p.exp_stride_u2;
+    device const ushort* dc1   = d_c1  + uint64_t(eid) * p.exp_stride_u2;
+    device const half4*  e_cb4 = d_cb4 + uint64_t(eid) * 544u;
+
+    for (uint t_start = 0; t_start < cnt; t_start += 32u) {
+        threadgroup half4* s_cb = (threadgroup half4*)s_shared;
+        for (uint i = tid; i < 544u; i += 128u) s_cb[i] = e_cb4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        uint sl0 = t_start + t0, sl1 = t_start + t0 + 16u;
+        bool v0 = (sl0 < cnt), v1 = (sl1 < cnt);
+
+        for (uint g = 0; g < p.nc4; ++g) {
+            uint64_t off = uint64_t(g) * p.out_f + r_load;
+            uint pk0 = (r_load < p.out_f) ? dc0[off] : 0u;
+            uint pk1 = (r_load < p.out_f) ? uint(dc1[off]) : 0u;
+            uint c0 = (pk0 >> (sg_id * 8u)) & 0xFFu;
+            uint c1 = (pk1 >> (sg_id * 4u)) & 0xFu;
+            threadgroup half4* wdst = (threadgroup half4*)(s_W + lane * 36u + sg_id * 8u);
+            wdst[0] = s_cb[c0 * 2u]      + s_cb[(256u + c1) * 2u];
+            wdst[1] = s_cb[c0 * 2u + 1u] + s_cb[(256u + c1) * 2u + 1u];
+
+            ((threadgroup half4*)(s_X + t0 * 36u))[k4]         = v0 ? hm_h4[uint64_t(exp_off + sl0) * in_f4 + g * 8u + k4] : half4(0.0h);
+            ((threadgroup half4*)(s_X + (t0 + 16u) * 36u))[k4] = v1 ? hm_h4[uint64_t(exp_off + sl1) * in_f4 + g * 8u + k4] : half4(0.0h);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, s_W + (sg_r * 16u + 0u) * 36u + kk, 36);
+                simdgroup_load(a1, s_W + (sg_r * 16u + 8u) * 36u + kk, 36);
+                simdgroup_load(b0, s_X + (sg_c * 16u + 0u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_load(b1, s_X + (sg_c * 16u + 8u) * 36u + kk, 36, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* s_out = (threadgroup float*)s_shared;
+        simdgroup_store(acc00, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc01, s_out + (sg_r * 16u + 0u) * 32u + (sg_c * 16u + 8u), 32);
+        simdgroup_store(acc10, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 0u), 32);
+        simdgroup_store(acc11, s_out + (sg_r * 16u + 8u) * 32u + (sg_c * 16u + 8u), 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_load < p.out_f) {
+            float ao_v = float(d_ao[uint64_t(eid) * p.out_f + r_load]);
+            for (uint n_loc = sg_id; n_loc < 32u; n_loc += 4u) {
+                uint sl = t_start + n_loc;
+                if (sl < cnt) {
+                    uint slot = exp_off + sl;
+                    dn_out[uint64_t(slot) * p.out_f + r_load] = s_out[lane * 32u + n_loc] * ao_v * hm_sc[slot] * sorted_wt[slot];
+                }
+            }
+        }
+        if (t_start + 32u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Deterministic scatter-add of top-8 expert outputs per token (zero float atomics!)
 kernel void moe_scatter_add_batched(
     device const float* dn_out      [[buffer(0)]],
@@ -1901,6 +2329,7 @@ guard magic == "F3BM" else { fatalError("Invalid magic: \(magic)") }
 let u32Ptr = basePtr.advanced(by: 4).assumingMemoryBound(to: UInt32.self)
 let fileVer = Int(u32Ptr[0])
 let is1CbMoE = (fileVer == 2)
+let is15bMoE = (fileVer == 3)
 let nL = Int(u32Ptr[1]), d = Int(u32Ptr[2]), qOut = Int(u32Ptr[3]), kvOut = Int(u32Ptr[4])
 let nHeads = Int(u32Ptr[5]), nKv = Int(u32Ptr[6]), hd = Int(u32Ptr[7])
 let nExp = Int(u32Ptr[8]), topK = (overrideTopK > 0 ? min(overrideTopK, Int(u32Ptr[9])) : Int(u32Ptr[9])), inter = Int(u32Ptr[10]), V = Int(u32Ptr[11])
@@ -1925,11 +2354,12 @@ let oVCodes = nextOff((d/32)*kvOut*8), oVCb = nextOff(2*256*8*2), oVIx = nextOff
 let oOCodes = nextOff((qOut/32)*d*8),  oOCb = nextOff(2*256*8*2), oOIx = nextOff(qOut*2),  oOAo = nextOff(d*2)
 let gExpStrideU2 = (d / 32) * inter
 let dExpStrideU2 = (inter / 32) * d
-let moeCodeB = is1CbMoE ? 4 : 8
-let moeCbCnt = is1CbMoE ? 1 : 2
-let oGCodes = nextOff(nExp*gExpStrideU2*moeCodeB), oGCb = nextOff(moeCbCnt*256*8*2), oGIx = nextOff(d*2), oGAo = nextOff(nExp*inter*2)
-let oUCodes = nextOff(nExp*gExpStrideU2*moeCodeB), oUCb = nextOff(moeCbCnt*256*8*2), oUIx = nextOff(d*2), oUAo = nextOff(nExp*inter*2)
-let oDnCodes = nextOff(nExp*dExpStrideU2*moeCodeB), oDnCb = nextOff(nExp*moeCbCnt*256*8*2), oDnIx = nextOff(nExp*inter*2), oDnAo = nextOff(nExp*d*2)
+let moeCodeB = (is1CbMoE || is15bMoE) ? 4 : 8
+let moeCbCnt = (is1CbMoE || is15bMoE) ? 1 : 2
+let moeCbEnt = is15bMoE ? 272 : (moeCbCnt * 256)
+let oGCodes = nextOff(nExp*gExpStrideU2*moeCodeB), oGC1 = is15bMoE ? nextOff(nExp*gExpStrideU2*2) : 0, oGCb = nextOff(moeCbEnt*8*2), oGIx = nextOff(d*2), oGAo = nextOff(nExp*inter*2)
+let oUCodes = nextOff(nExp*gExpStrideU2*moeCodeB), oUC1 = is15bMoE ? nextOff(nExp*gExpStrideU2*2) : 0, oUCb = nextOff(moeCbEnt*8*2), oUIx = nextOff(d*2), oUAo = nextOff(nExp*inter*2)
+let oDnCodes = nextOff(nExp*dExpStrideU2*moeCodeB), oDnC1 = is15bMoE ? nextOff(nExp*dExpStrideU2*2) : 0, oDnCb = nextOff(nExp*moeCbEnt*8*2), oDnIx = nextOff(nExp*inter*2), oDnAo = nextOff(nExp*d*2)
 
 guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { fatalError("No Metal") }
 let lib = try dev.makeLibrary(source: metalSrc, options: nil)
@@ -1938,11 +2368,11 @@ func mkP(_ n: String) throws -> MTLComputePipelineState { try dev.makeComputePip
 // T=1 Decode Pipelines
 let pEmb = try mkP("embed_int8"), pNorm = try mkP("rms_norm")
 let pBuild = try mkP("build_lut"), pBuild3 = try mkP("build_lut_3")
-let pBuild2 = try mkP(is1CbMoE ? "build_lut_2_1cb" : "build_lut_2"), pBuildDn = try mkP(is1CbMoE ? "build_lut_moe_down_1cb" : "build_lut_moe_down")
+let pBuild2 = try mkP(is15bMoE ? "build_lut_2_15b" : (is1CbMoE ? "build_lut_2_1cb" : "build_lut_2")), pBuildDn = try mkP(is15bMoE ? "build_lut_moe_down_15b" : (is1CbMoE ? "build_lut_moe_down_1cb" : "build_lut_moe_down"))
 let pQkv = try mkP("mv_qkv_fused"), pMv = try mkP("mv_l1_sk"), pRed = try mkP("reduce_sk")
 let pQk = try mkP("qknorm_rope_kv"), pAttn = try mkP("gqa_attn_simd")
 let pRoutLog = try mkP("moe_router_logits"), pRoutSel = try mkP("moe_router_select")
-let pMoeGU = try mkP(is1CbMoE ? "moe_gate_up_swiglu_1cb" : "moe_gate_up_swiglu_fused"), pMoeDn = try mkP(is1CbMoE ? "moe_down_l1_1cb" : "moe_down_l1"), pSum8 = try mkP("moe_sum8_residual")
+let pMoeGU = try mkP(is15bMoE ? "moe_gate_up_swiglu_15b" : (is1CbMoE ? "moe_gate_up_swiglu_1cb" : "moe_gate_up_swiglu_fused")), pMoeDn = try mkP(is15bMoE ? "moe_down_l1_15b" : (is1CbMoE ? "moe_down_l1_1cb" : "moe_down_l1")), pSum8 = try mkP("moe_sum8_residual")
 let pLM = try mkP("lm_head_int8"), pLM4 = try mkP("lm_head_int4"), pRepackLM4 = try mkP("repack_lm_int8_to_int4")
 
 // Batched AMX Prefill Pipelines
@@ -1952,7 +2382,7 @@ let pAmxGemm = try mkP("lut_amx_gemm")
 let pQkBat = try mkP("qknorm_rope_kv_batched"), pAttnBat = try mkP("gqa_attn_simd_batched")
 let pRoutLogBat = try mkP("moe_router_logits_batched"), pRoutSelBat = try mkP("moe_router_select_batched")
 let pBucket = try mkP("moe_bucket_experts")
-let pMoeGUBat = try mkP(is1CbMoE ? "moe_gu_amx_32x32_1cb" : "moe_gu_amx_32x32"), pMoeDnBat = try mkP(is1CbMoE ? "moe_down_amx_32x32_1cb" : "moe_down_amx_32x32")
+let pMoeGUBat = try mkP(is15bMoE ? "moe_gu_amx_32x32_15b" : (is1CbMoE ? "moe_gu_amx_32x32_1cb" : "moe_gu_amx_32x32")), pMoeDnBat = try mkP(is15bMoE ? "moe_down_amx_32x32_15b" : (is1CbMoE ? "moe_down_amx_32x32_1cb" : "moe_down_amx_32x32"))
 let pScatterBat = try mkP("moe_scatter_add_batched")
 
 func makeNoCopy(offset: Int, bytes: Int) -> MTLBuffer {
@@ -2159,6 +2589,7 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(lb, offset: oGAo, index: 4); enc.setBuffer(lb, offset: oUAo, index: 5)
         enc.setBuffer(eidsBuf, offset: 0, index: 6); enc.setBuffer(hMidBuf, offset: 0, index: 7)
         enc.setBytes(&gup, length: MemoryLayout<MoeGUP>.stride, index: 8)
+        if is15bMoE { enc.setBuffer(lb, offset: oGC1, index: 9); enc.setBuffer(lb, offset: oUC1, index: 10) }
         enc.dispatchThreadgroups(MTLSize(width: (inter+63)/64, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
         enc.setComputePipelineState(pBuildDn)
@@ -2172,6 +2603,7 @@ func stepToken(tokId: Int, pos: Int, runLM: Bool) -> (wallMs: Double, gpuMs: Dou
         enc.setBuffer(lb, offset: oDnAo, index: 2); enc.setBuffer(eidsBuf, offset: 0, index: 3)
         enc.setBuffer(ewtsBuf, offset: 0, index: 4); enc.setBuffer(dnPartsBuf, offset: 0, index: 5)
         enc.setBytes(&dnp, length: MemoryLayout<MoeDnP>.stride, index: 6)
+        if is15bMoE { enc.setBuffer(lb, offset: oDnC1, index: 7) }
         enc.dispatchThreadgroups(MTLSize(width: (d+127)/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(pSum8)
@@ -2320,6 +2752,7 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool) -> (w
         enc.setBuffer(xScaleABuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
         enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortTokBuf, offset: 0, index: 7)
         enc.setBuffer(hMidBatBuf, offset: 0, index: 8); enc.setBytes(&moeGateP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        if is15bMoE { enc.setBuffer(lb, offset: oGC1, index: 10) }
         enc.dispatchThreadgroups(MTLSize(width: (inter + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(pPrepX)
@@ -2334,6 +2767,7 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool) -> (w
         enc.setBuffer(xScaleABuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
         enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortTokBuf, offset: 0, index: 7)
         enc.setBuffer(hMidBatBuf, offset: 0, index: 8); enc.setBytes(&moeUpP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        if is15bMoE { enc.setBuffer(lb, offset: oUC1, index: 10) }
         enc.dispatchThreadgroups(MTLSize(width: (inter + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         // 8) Prescale hMidBatBuf per slot -> 12.5 KB SRAM BM=32 BN=32 depth=1 Down_proj -> Deterministic Scatter-Add
@@ -2349,6 +2783,7 @@ func prefillChunk(_ toks: ArraySlice<Int>, startPos: Int, runLastLM: Bool) -> (w
         enc.setBuffer(hMidScaleBuf, offset: 0, index: 4); enc.setBuffer(expCntBuf, offset: 0, index: 5)
         enc.setBuffer(expOffBuf, offset: 0, index: 6); enc.setBuffer(sortWtBuf, offset: 0, index: 7)
         enc.setBuffer(dnOutBatBuf, offset: 0, index: 8); enc.setBytes(&moeDnP, length: MemoryLayout<MoeBmP>.stride, index: 9)
+        if is15bMoE { enc.setBuffer(lb, offset: oDnC1, index: 10) }
         enc.dispatchThreadgroups(MTLSize(width: (d + 31)/32, height: nExp, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(pScatterBat)
@@ -3176,7 +3611,7 @@ if evalStdin {
 
 let tokBadge = bpeTokenizer != nil ? "Exact BPE" : "Greedy Vocab"
 print("============================================================================================")
-print("Flash3b-LUT MoE Engine v7 (F3BM v1/v2 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
+print("Flash3b-LUT MoE Engine v8 (F3BM v1/v2/v3 + Batched AMX Prefill + OpenAI Server + Exact BPE) | GPU: \(dev.name)")
 print(String(format: "Model: %dL d=%d H=%d/%d hd=%d E=%d(top-%d) inter=%d V=%d | File: %.2f GB | KV: %d tok (%.0f MB) | %@ | Chunk: %d | Load: %.0f ms",
              nL, d, nHeads, nKv, hd, nExp, topK, inter, V, Double(fileSize)/1e9, maxSeq, Double(kvBytesTotal)/1e6, tokBadge, prefillChunkSize, loadMs))
 print("============================================================================================")
@@ -3302,7 +3737,7 @@ if profileMode {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
     }
-    totIso += timeStage("2. Build LUTs (QKV+O+GU+Dn)", is1CbMoE ? (61.44 + 12.29 + 18.43 * Double(topK)/8.0) : (61.44 + 24.58 + 36.86 * Double(topK)/8.0)) { enc in
+    totIso += timeStage("2. Build LUTs (QKV+O+GU+Dn)", is15bMoE ? (61.44 + 13.06 + 19.58 * Double(topK)/8.0) : (is1CbMoE ? (61.44 + 12.29 + 18.43 * Double(topK)/8.0) : (61.44 + 24.58 + 36.86 * Double(topK)/8.0))) { enc in
         for l in 0..<nL {
             let lb = layerBufs[l]
             enc.setComputePipelineState(pBuild3)
@@ -3365,7 +3800,7 @@ if profileMode {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
     }
-    totIso += timeStage("6. MoE Gate+Up+SwiGLU (\(topK)E)", (is1CbMoE ? 151.0 : 302.0) * Double(topK) / 8.0) { enc in
+    totIso += timeStage("6. MoE Gate+Up+SwiGLU (\(topK)E)", (is15bMoE ? 226.5 : (is1CbMoE ? 151.0 : 302.0)) * Double(topK) / 8.0) { enc in
         for l in 0..<nL {
             let lb = layerBufs[l]
             enc.setComputePipelineState(pMoeGU)
@@ -3374,16 +3809,18 @@ if profileMode {
             enc.setBuffer(lb, offset: oGAo, index: 4); enc.setBuffer(lb, offset: oUAo, index: 5)
             enc.setBuffer(eidsBuf, offset: 0, index: 6); enc.setBuffer(hMidBuf, offset: 0, index: 7)
             enc.setBytes(&gup, length: MemoryLayout<MoeGUP>.stride, index: 8)
+        if is15bMoE { enc.setBuffer(lb, offset: oGC1, index: 9); enc.setBuffer(lb, offset: oUC1, index: 10) }
             enc.dispatchThreadgroups(MTLSize(width: (inter+63)/64, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         }
     }
-    totIso += timeStage("7. MoE Down + Sum (\(topK)E)", (is1CbMoE ? 75.5 : 151.0) * Double(topK) / 8.0) { enc in
+    totIso += timeStage("7. MoE Down + Sum (\(topK)E)", (is15bMoE ? 113.2 : (is1CbMoE ? 75.5 : 151.0)) * Double(topK) / 8.0) { enc in
         for l in 0..<nL {
             let lb = layerBufs[l]
             enc.setComputePipelineState(pMoeDn)
             enc.setBuffer(lb, offset: oDnCodes, index: 0); enc.setBuffer(lutDn8, offset: 0, index: 1); enc.setBuffer(lb, offset: oDnAo, index: 2)
             enc.setBuffer(eidsBuf, offset: 0, index: 3); enc.setBuffer(ewtsBuf, offset: 0, index: 4); enc.setBuffer(dnPartsBuf, offset: 0, index: 5)
             enc.setBytes(&dnp, length: MemoryLayout<MoeDnP>.stride, index: 6)
+        if is15bMoE { enc.setBuffer(lb, offset: oDnC1, index: 7) }
             enc.dispatchThreadgroups(MTLSize(width: (d+127)/128, height: topK, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             enc.setComputePipelineState(pSum8)
             enc.setBuffer(dnPartsBuf, offset: 0, index: 0); enc.setBuffer(hiddenBuf, offset: 0, index: 1)
@@ -3474,7 +3911,7 @@ if let prompt = userPrompt {
     var pendingUTF8: [UInt8] = []
     var nextTok = sampleNextToken(seen: seen, t: temp, p: topP, kVal: topKVal, pp: presencePenalty, greedy: useGreedy)
     let modeStr = useGreedy || temp <= 0 ? "greedy" : String(format: "T=%.1f P=%.1f K=%d PP=%.1f", temp, topP, topKVal, presencePenalty)
-    print("\n[Qwen3-30B-A3B-Instruct \(is1CbMoE ? "1.01 b/w MoE" : "2.01 b/w") | \(modeStr)]: ", terminator: "")
+    print("\n[Qwen3-30B-A3B-Instruct \(is15bMoE ? "1.50 b/w MoE" : (is1CbMoE ? "1.01 b/w MoE" : "2.01 b/w")) | \(modeStr)]: ", terminator: "")
     fflush(stdout)
     let tGen0 = CFAbsoluteTimeGetCurrent()
     var genN = 0

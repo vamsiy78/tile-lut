@@ -295,45 +295,24 @@ def requant_shared_gu_1cb(raw: memoryview, m: F3BMFile, is_up: bool, s_in: torch
     new_ix = (1.0 / s_eff).to(torch.float16).to(torch.float32)
     scale_ratio = old_ix / new_ix  # W_tilde = W_teacher / new_ix = (cb_sum * old_ao) * (old_ix / new_ix)
 
-    # Pass 1: Gather 256K activation-scaled chunks across all 128 experts to train fresh 1-stage cb0
+    # Pass 1: Sample 256K chunks from 32 strided experts to train fresh 1-stage cb0
     samples = []
-    per_exp = 2048
-    for e in range(nExp):
-        c_e = torch.from_numpy(np.ascontiguousarray(codes2[e].transpose(1, 0, 2, 3).reshape(inter, nc, 2))).to(device=device, dtype=torch.long)
+    for e in range(0, nExp, 4):
+        c_e = torch.from_numpy(np.ascontiguousarray(codes2[e].transpose(1, 0, 2, 3).reshape(inter, nc, 2))).to(device=device, dtype=torch.int32)
         ao_e = torch.from_numpy(old_ao[e].copy()).to(device=device, dtype=torch.float32)
         w_t = (cb2[0][c_e[..., 0]] + cb2[1][c_e[..., 1]]).reshape(inter, d) * ao_e[:, None] * scale_ratio[None, :]
         row_s = torch.sqrt(w_t.pow(2).mean(dim=1, keepdim=True) + 1e-10)
         u_e = (w_t / row_s).reshape(inter * nc, 8)
-        pick = torch.randint(0, inter * nc, (per_exp,), device=device)
+        pick = torch.randint(0, inter * nc, (8192,), device=device)
         samples.append(u_e[pick])
-    sample_mat = torch.cat(samples, dim=0)
-    cb0 = kmeans_8d_mps(sample_mat, k=256, iters=16, init_cb=cb2[0])
+    cb0 = kmeans_8d_mps(torch.cat(samples, dim=0), k=256, iters=12, init_cb=cb2[0]).to(torch.float16).to(torch.float32)
 
-    # Pass 2: Assign fresh optimal c0 for all 128 experts + accumulate exact centroid polish & LSQ ao
+    # Pass 2: Single full assignment + exact LSQ ao per row (Stage-2 Adam polishes cb0 & ao next)
     c0_all = np.empty((nExp, inter, nc), dtype=np.uint8)
     new_ao = torch.empty((nExp, inter), device=device, dtype=torch.float32)
-    cb_sum = torch.zeros_like(cb0)
-    cb_cnt = torch.zeros(256, device=device, dtype=torch.float32)
-
-    for e in range(nExp):
-        c_e = torch.from_numpy(np.ascontiguousarray(codes2[e].transpose(1, 0, 2, 3).reshape(inter, nc, 2))).to(device=device, dtype=torch.long)
-        ao_e = torch.from_numpy(old_ao[e].copy()).to(device=device, dtype=torch.float32)
-        w_t = (cb2[0][c_e[..., 0]] + cb2[1][c_e[..., 1]]).reshape(inter, d) * ao_e[:, None] * scale_ratio[None, :]
-        row_s = torch.sqrt(w_t.pow(2).mean(dim=1, keepdim=True) + 1e-10)
-        u_e = (w_t / row_s).reshape(inter * nc, 8)
-        idx = assign_8d_mps(u_e, cb0)
-        cb_sum.index_add_(0, idx, u_e)
-        cb_cnt.index_add_(0, idx, torch.ones(inter * nc, device=device, dtype=torch.float32))
-        c0_all[e] = idx.reshape(inter, nc).to(torch.uint8).cpu().numpy()
-
-    alive = cb_cnt > 0
-    cb0[alive] = cb_sum[alive] / cb_cnt[alive].unsqueeze(1)
-    cb0 = cb0.to(torch.float16).to(torch.float32)
-
-    # Pass 3: Re-assign with polished cb0 + compute exact LSQ ao per row
     cos_num = 0.0; cos_den_a = 0.0; cos_den_b = 0.0
     for e in range(nExp):
-        c_e = torch.from_numpy(np.ascontiguousarray(codes2[e].transpose(1, 0, 2, 3).reshape(inter, nc, 2))).to(device=device, dtype=torch.long)
+        c_e = torch.from_numpy(np.ascontiguousarray(codes2[e].transpose(1, 0, 2, 3).reshape(inter, nc, 2))).to(device=device, dtype=torch.int32)
         ao_e = torch.from_numpy(old_ao[e].copy()).to(device=device, dtype=torch.float32)
         w_t = (cb2[0][c_e[..., 0]] + cb2[1][c_e[..., 1]]).reshape(inter, d) * ao_e[:, None] * scale_ratio[None, :]
         row_s = torch.sqrt(w_t.pow(2).mean(dim=1, keepdim=True) + 1e-10)
@@ -386,18 +365,9 @@ def requant_per_expert_down_1cb(raw: memoryview, m: F3BMFile, hmid_rms: np.ndarr
         row_s = torch.sqrt(w_t.pow(2).mean(dim=1, keepdim=True) + 1e-10)
         u_e = (w_t / row_s).reshape(d * nc, 8)
 
-        # Subsample 32K of 196K chunks for fast 10-iter K-means, then full assign + 1 exact polish
-        pick = torch.randint(0, d * nc, (32768,), device=device)
-        cb0 = kmeans_8d_mps(u_e[pick], k=256, iters=10, init_cb=cb2[0])
-        idx = assign_8d_mps(u_e, cb0, chunk=262144)
-        cb_sum = torch.zeros_like(cb0)
-        cb_cnt = torch.zeros(256, device=device, dtype=torch.float32)
-        cb_sum.index_add_(0, idx, u_e)
-        cb_cnt.index_add_(0, idx, torch.ones(d * nc, device=device, dtype=torch.float32))
-        alive = cb_cnt > 0
-        cb0[alive] = cb_sum[alive] / cb_cnt[alive].unsqueeze(1)
-        cb0 = cb0.to(torch.float16).to(torch.float32)
-
+        # Fast 8-iter K-means on 16K subsample + single full assign (Stage-2 Adam polishes cb0 & ao)
+        pick = torch.randint(0, d * nc, (16384,), device=device)
+        cb0 = kmeans_8d_mps(u_e[pick], k=256, iters=8, init_cb=cb2[0]).to(torch.float16).to(torch.float32)
         idx = assign_8d_mps(u_e, cb0, chunk=262144)
         w_q = cb0[idx].reshape(d, inter)
         uv = (w_t * w_q).sum(dim=1)
@@ -418,26 +388,28 @@ def requant_per_expert_down_1cb(raw: memoryview, m: F3BMFile, hmid_rms: np.ndarr
     return c0_all, cb0_all, new_ix_all, new_ao_all, cos_aw
 
 def blockwise_qat_layer(
-    h_s_mid: torch.Tensor, h_t_next: torch.Tensor,
+    h_s_mid: torch.Tensor, h_t_mid: torch.Tensor, h_t_next: torch.Tensor,
     post_norm_init: torch.Tensor, router_w: torch.Tensor,
     c_g_cpu: np.ndarray, c_u_cpu: np.ndarray, c_d_cpu: np.ndarray,
     g_cb_i: torch.Tensor, u_cb_i: torch.Tensor, d_cb_i: torch.Tensor,
     g_ix: torch.Tensor, u_ix: torch.Tensor, d_ix: torch.Tensor,
     g_ao_i: torch.Tensor, u_ao_i: torch.Tensor, d_ao_i: torch.Tensor,
-    m: F3BMFile, steps: int, lr: float, device
+    m: F3BMFile, steps: int, lr: float, device, res_weight: float = 0.05
 ):
     """
-    Exact split-pass error-feedback Blockwise QAT on MPS (<300 MB RAM).
-    Optimizes (g_cb, u_cb, d_cb, g_ao, u_ao, d_ao, post_norm) to minimize:
-        || (h_s_mid + MoE_student(h_s_mid)) - h_t_next ||^2 / || y_target ||^2
+    Direct MoE-Delta + Mild Residual-Feedback Blockwise QAT on MPS (<500 MB RAM).
+    Loss = RelMSE(Y_s_moe, Y_t_moe) + res_weight * RelMSE(H_s_mid + Y_s_moe, H_t_next)
+    Avoids residual-stream norm swamping MoE gradients in middle layers (L04..L36),
+    and batches 8 experts per backward() for ~2x faster MPS throughput.
     """
     B, S, d = h_s_mid.shape
     N = B * S
     h_s_flat = h_s_mid.view(N, d)
-    y_target = (h_t_next - h_s_mid).view(N, d)
-    target_energy = y_target.pow(2).sum().clamp_min(1e-8)
+    h_t_next_flat = h_t_next.view(N, d)
+    y_t_moe = (h_t_next - h_t_mid).view(N, d)
+    y_energy = y_t_moe.pow(2).sum().clamp_min(1e-8)
+    h_energy = h_t_next_flat.pow(2).sum().clamp_min(1e-8)
 
-    # Fix routing on initial student post_norm (router is frozen) -> avoids discrete top-k jitter
     with torch.no_grad():
         x_init = rms_norm_t(h_s_flat, post_norm_init, m.rmsEps)
         eids, ewts = route_tokens(x_init, router_w, m.topK, m.normTopk)
@@ -446,14 +418,14 @@ def blockwise_qat_layer(
         for e in range(m.nExp):
             tok_idx, slot_idx = np.where(eids_cpu == e)
             if len(tok_idx) > 0:
-                t_idx = torch.from_numpy(tok_idx).to(device=device, dtype=torch.long)
-                w_e = ewts[t_idx, torch.from_numpy(slot_idx).to(device=device, dtype=torch.long)]
+                t_idx = torch.from_numpy(tok_idx).to(device=device, dtype=torch.int32)
+                w_e = ewts[t_idx, torch.from_numpy(slot_idx).to(device=device, dtype=torch.int32)]
                 active_experts.append((e, t_idx, w_e))
 
-    # Keep uint8 codes on MPS (only 75 MB total!)
-    c_g_dev = torch.from_numpy(c_g_cpu).to(device=device, dtype=torch.uint8)
-    c_u_dev = torch.from_numpy(c_u_cpu).to(device=device, dtype=torch.uint8)
-    c_d_dev = torch.from_numpy(c_d_cpu).to(device=device, dtype=torch.uint8)
+    # Pre-cast codes to int32 on MPS (~300 MB total, avoids 5,120 casts/layer)
+    c_g_dev = torch.from_numpy(c_g_cpu).to(device=device, dtype=torch.int32)
+    c_u_dev = torch.from_numpy(c_u_cpu).to(device=device, dtype=torch.int32)
+    c_d_dev = torch.from_numpy(c_d_cpu).to(device=device, dtype=torch.int32)
 
     g_cb = g_cb_i.clone().detach().requires_grad_(True)
     u_cb = u_cb_i.clone().detach().requires_grad_(True)
@@ -471,50 +443,55 @@ def blockwise_qat_layer(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1), eta_min=lr * 0.1)
 
     rel_mse_start = None
-    rel_mse_end = None
+    BATCH_E = 8
 
     for step in range(steps):
         opt.zero_grad(set_to_none=True)
 
-        # Pass 1 (no_grad): compute full MoE output & exact residual gradient grad_y
+        # Pass 1 (no_grad): compute full MoE output & exact composite gradient grad_y
         with torch.no_grad():
             x_m = rms_norm_t(h_s_flat, post_norm, m.rmsEps)
             y_pred = torch.zeros((N, d), device=device, dtype=torch.float32)
             for e, t_idx, w_e in active_experts:
                 xe = x_m[t_idx]
-                wg = g_cb[c_g_dev[e].long()].reshape(m.inter, d) * g_ao[e].unsqueeze(1)
-                wu = u_cb[c_u_dev[e].long()].reshape(m.inter, d) * u_ao[e].unsqueeze(1)
-                wd = d_cb[e][c_d_dev[e].long()].reshape(d, m.inter) * d_ao[e].unsqueeze(1)
+                wg = g_cb[c_g_dev[e]].reshape(m.inter, d) * g_ao[e].unsqueeze(1)
+                wu = u_cb[c_u_dev[e]].reshape(m.inter, d) * u_ao[e].unsqueeze(1)
+                wd = d_cb[e][c_d_dev[e]].reshape(d, m.inter) * d_ao[e].unsqueeze(1)
                 hm = F.silu((xe * g_ix) @ wg.t()) * ((xe * u_ix) @ wu.t())
                 ye = (hm * d_ix[e]) @ wd.t()
                 y_pred.index_add_(0, t_idx, ye * w_e.unsqueeze(1))
-            err = y_pred - y_target
-            rel_mse = float((err.pow(2).sum() / target_energy).item())
+            err_moe = y_pred - y_t_moe
+            err_res = (h_s_flat + y_pred) - h_t_next_flat
+            rel_mse = float((err_moe.pow(2).sum() / y_energy).item())
             if step == 0:
                 rel_mse_start = rel_mse
-            rel_mse_end = rel_mse
-            grad_y = (2.0 / target_energy) * err  # exact d(rel_mse)/d(y_pred)
+            grad_y = (2.0 / y_energy) * err_moe + (2.0 * res_weight / h_energy) * err_res
 
-        # Pass 2: split-pass exact autograd (1 expert at a time -> <20 MB peak autograd graph!)
+        # Pass 2: 8-expert batched exact autograd (8x fewer MPS graph syncs!)
         x_m_g = rms_norm_t(h_s_flat, post_norm, m.rmsEps)
         grad_xm = torch.zeros_like(x_m_g)
-        for e, t_idx, w_e in active_experts:
-            xe = x_m_g[t_idx].detach().requires_grad_(True)
-            hot = (t_idx.numel() >= 16)
-            gao_e = g_ao[e] if hot else g_ao[e].detach()
-            uao_e = u_ao[e] if hot else u_ao[e].detach()
-            dao_e = d_ao[e] if hot else d_ao[e].detach()
-            dcb_e = d_cb[e] if hot else d_cb[e].detach()
-            wg = g_cb[c_g_dev[e].long()].reshape(m.inter, d) * gao_e.unsqueeze(1)
-            wu = u_cb[c_u_dev[e].long()].reshape(m.inter, d) * uao_e.unsqueeze(1)
-            wd = dcb_e[c_d_dev[e].long()].reshape(d, m.inter) * dao_e.unsqueeze(1)
-            hm = F.silu((xe * g_ix) @ wg.t()) * ((xe * u_ix) @ wu.t())
-            ye = (hm * d_ix[e]) @ wd.t()
-            surr = (ye * grad_y[t_idx] * w_e.unsqueeze(1)).sum()
-            surr.backward()
-            grad_xm.index_add_(0, t_idx, xe.grad)
+        for bi in range(0, len(active_experts), BATCH_E):
+            chunk = active_experts[bi : bi + BATCH_E]
+            xe_list = []
+            surr_sum = 0.0
+            for e, t_idx, w_e in chunk:
+                xe = x_m_g[t_idx].detach().requires_grad_(True)
+                xe_list.append((t_idx, xe))
+                hot = (t_idx.numel() >= 16)
+                gao_e = g_ao[e] if hot else g_ao[e].detach()
+                uao_e = u_ao[e] if hot else u_ao[e].detach()
+                dao_e = d_ao[e] if hot else d_ao[e].detach()
+                dcb_e = d_cb[e] if hot else d_cb[e].detach()
+                wg = g_cb[c_g_dev[e]].reshape(m.inter, d) * gao_e.unsqueeze(1)
+                wu = u_cb[c_u_dev[e]].reshape(m.inter, d) * uao_e.unsqueeze(1)
+                wd = dcb_e[c_d_dev[e]].reshape(d, m.inter) * dao_e.unsqueeze(1)
+                hm = F.silu((xe * g_ix) @ wg.t()) * ((xe * u_ix) @ wu.t())
+                ye = (hm * d_ix[e]) @ wd.t()
+                surr_sum = surr_sum + (ye * grad_y[t_idx] * w_e.unsqueeze(1)).sum()
+            surr_sum.backward()
+            for t_idx, xe in xe_list:
+                grad_xm.index_add_(0, t_idx, xe.grad)
 
-        # Trust-region L2 anchor (keeps cold/moderate experts & post_norm close to Stage-1 LSQ)
         anchor = 1e-3 * ((d_cb - d_cb_i).pow(2).mean() + (g_ao - g_ao_i).pow(2).mean() +
                          (u_ao - u_ao_i).pow(2).mean() + (d_ao - d_ao_i).pow(2).mean() +
                          (post_norm - post_norm_init).pow(2).mean())
@@ -524,7 +501,7 @@ def blockwise_qat_layer(
         opt.step()
         sched.step()
 
-    # Final forward with FP16-rounded weights so next layer sees EXACT student hidden states!
+    # Final forward with FP16-rounded weights so next layer sees exact student hidden states
     with torch.no_grad():
         g_cb_q = g_cb.to(torch.float16).to(torch.float32)
         u_cb_q = u_cb.to(torch.float16).to(torch.float32)
@@ -542,17 +519,17 @@ def blockwise_qat_layer(
             tok_idx, slot_idx = np.where(eids_f_cpu == e)
             if len(tok_idx) == 0:
                 continue
-            t_idx = torch.from_numpy(tok_idx).to(device=device, dtype=torch.long)
-            w_e = ewts_f[t_idx, torch.from_numpy(slot_idx).to(device=device, dtype=torch.long)]
+            t_idx = torch.from_numpy(tok_idx).to(device=device, dtype=torch.int32)
+            w_e = ewts_f[t_idx, torch.from_numpy(slot_idx).to(device=device, dtype=torch.int32)]
             xe = x_m[t_idx]
-            wg = g_cb_q[c_g_dev[e].long()].reshape(m.inter, d) * g_ao_q[e].unsqueeze(1)
-            wu = u_cb_q[c_u_dev[e].long()].reshape(m.inter, d) * u_ao_q[e].unsqueeze(1)
-            wd = d_cb_q[e][c_d_dev[e].long()].reshape(d, m.inter) * d_ao_q[e].unsqueeze(1)
+            wg = g_cb_q[c_g_dev[e]].reshape(m.inter, d) * g_ao_q[e].unsqueeze(1)
+            wu = u_cb_q[c_u_dev[e]].reshape(m.inter, d) * u_ao_q[e].unsqueeze(1)
+            wd = d_cb_q[e][c_d_dev[e]].reshape(d, m.inter) * d_ao_q[e].unsqueeze(1)
             hm = F.silu((xe * g_ix) @ wg.t()) * ((xe * u_ix) @ wu.t())
             ye = (hm * d_ix[e]) @ wd.t()
             y_final.index_add_(0, t_idx, ye * w_e.unsqueeze(1))
         h_s_next = h_s_mid + y_final.view(B, S, d)
-        final_rel_mse = float(((y_final - y_target).pow(2).sum() / target_energy).item())
+        final_rel_mse = float(((y_final - y_t_moe).pow(2).sum() / y_energy).item())
         h_cos = float(F.cosine_similarity(h_s_next.view(-1), h_t_next.view(-1), dim=0).item())
 
     return (h_s_next, g_cb_q, u_cb_q, d_cb_q, g_ao_q, u_ao_q, d_ao_q, pn_q,
@@ -725,7 +702,7 @@ def main():
             # Stage 2: Error-Feedback Blockwise QAT on MPS
             (H_s_next, g_cb_q, u_cb_q, d_cb_q, g_ao_q, u_ao_q, d_ao_q, pn_q,
              mse0, mse1, h_cos) = blockwise_qat_layer(
-                H_s_mid, H_t_next, post_norm, router_w,
+                H_s_mid, H_t_mid, H_t_next, post_norm, router_w,
                 c_g, c_u, c_d, g_cb, u_cb, d_cb, g_ix, u_ix, d_ix, g_ao, u_ao, d_ao,
                 m, args.steps, args.lr, device
             )
