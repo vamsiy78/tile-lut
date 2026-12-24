@@ -1,0 +1,119 @@
+{
+  "Flash3b-v12.1_INT8KV_Lossless": {
+    "code": "2/10",
+    "math": "7/10",
+    "json": "4/5",
+    "total_pct": 52.0,
+    "decode_tok_s": 66.0,
+    "ttft_ms": 411.0,
+    "code_detail": {
+      "lru_cache": true,
+      "merge_intervals": true,
+      "topo_sort": false,
+      "eval_expr": false,
+      "min_window": false,
+      "dijkstra": false,
+      "trie": false,
+      "median_two_sorted": false,
+      "wildcard_match": false,
+      "rle_codec": false
+    },
+    "math_detail": {
+      "m1": true,
+      "m2": true,
+      "m3": false,
+      "m4": true,
+      "m5": false,
+      "m6": false,
+      "m7": true,
+      "m8": true,
+      "m9": true,
+      "m10": true
+    },
+    "json_detail": {
+      "j1_weather": true,
+      "j2_sql_filter": true,
+      "j3_nested_k8s": true,
+      "j4_extract": true,
+      "j5_multi_tool": false
+    }
+  },
+  "Flash3b-v12.1_INT8KV_TopP85": {
+    "code": "1/10",
+    "math": "6/10",
+    "json": "4/5",
+    "total_pct": 44.0,
+    "decode_tok_s": 71.6,
+    "ttft_ms": 404.0,
+    "code_detail": {
+      "lru_cache": false,
+      "merge_intervals": true,
+      "topo_sort": false,
+      "eval_expr": false,
+      "min_window": false,
+      "dijkstra": false,
+      "trie": false,
+      "median_two_sorted": false,
+      "wildcard_match": false,
+      "rle_codec": false
+    },
+    "math_detail": {
+      "m1": true,
+      "m2": true,
+      "m3": false,
+      "m4": true,
+      "m5": false,
+      "m6": false,
+      "m7": true,
+      "m8": true,
+      "m9": true,
+      "m10": false
+    },
+    "json_detail": {
+      "j1_weather": true,
+      "j2_sql_filter": true,
+      "j3_nested_k8s": true,
+      "j4_extract": true,
+      "j5_multi_tool": false
+    }
+  },
+  "Unsloth_UD-IQ2_XXS_10.34GB": {
+    "code": "9/10",
+    "math": "6/10",
+    "json": "5/5",
+    "total_pct": 80.0,
+    "decode_tok_s": 33.8,
+    "ttft_ms": 430.0,
+    "code_detail": {
+      "lru_cache": true,
+      "merge_intervals": true,
+      "topo_sort": true,
+      "eval_expr": false,
+      "min_window": true,
+      "dijkstra": true,
+      "trie": true,
+      "median_two_sorted": true,
+      "wildcard_match": true,
+      "rle_codec": true
+    },
+    "math_detail": {
+      "m1": true,
+      "m2": true,
+      "m3": false,
+      "m4": true,
+      "m5": false,
+      "m6": false,
+      "m7": true,
+      "m8": true,
+      "m9": true,
+      "m10": false
+    },
+    "json_detail": {
+      "j1_weather": true,
+      "j2_sql_filter": true,
+      "j3_nested_k8s": true,
+      "j4_extract": true,
+      "j5_multi_tool": true
+    }
+  }
+}

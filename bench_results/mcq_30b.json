@@ -1,0 +1,34 @@
+{
+  "Flash3b-v12.1_INT8KV": {
+    "MMLU": 67.5,
+    "ARC-Chal": 93.0,
+    "BoolQ": 83.0,
+    "Avg": 81.17,
+    "eval_sec": 368.5,
+    "prefill_tok_s": 134.3
+  },
+  "Flash3b-v12.1_FP16KV": {
+    "MMLU": 67.0,
+    "ARC-Chal": 93.0,
+    "BoolQ": 81.0,
+    "Avg": 80.33,
+    "eval_sec": 403.4,
+    "prefill_tok_s": 122.7
+  },
+  "Flash3b-v12.1_TopP85_INT8KV": {
+    "MMLU": 67.5,
+    "ARC-Chal": 93.0,
+    "BoolQ": 83.0,
+    "Avg": 81.17,
+    "eval_sec": 425.1,
+    "prefill_tok_s": 116.4
+  },
+  "Unsloth_UD-IQ2_XXS_10.34GB": {
+    "MMLU": 73.0,
+    "ARC-Chal": 96.5,
+    "BoolQ": 82.0,
+    "Avg": 83.83,
+    "eval_sec": 247.3,
+    "prefill_tok_s": 200.2
+  }
+}
