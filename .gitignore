@@ -26,3 +26,10 @@ __pycache__/
 *.f3bm
 *.tmp
 qwen3_30b_resume/
+
+# FlashInkling / FlashPuli / DFlash-2 checkpoints & local metadata
+models/
+*.ink2
+*.df2
+*.f3gp
+*.tm2

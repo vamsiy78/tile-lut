@@ -4,11 +4,12 @@ Standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines an
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
 - **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
+- **`FlashInkling v2.4` & `FlashPuli` + Native Metal `DFlash-2` (`.ink2` / `.f3gp` / `.tm2` / `.df2`):** Standalone Swift + Metal engines with native **DFlash-2 speculative decoding** (`445.8 MB` `.df2` 5-layer drafter + 2-tap dynamic convolutions + Rank-256 candidate selector). `FlashInkling v2.4` runs looped Sparse MoE (**Inkling-2-Mini**: 24L -> 48 visits across 3 loop passes, 128 experts `topK=8` in `NF3`/`NF2`, 192 short-conv states, Group-32 INT8 KV, **`9.90 GB`**) inside 16 GB RAM on an M4 Air at **`29.03 tok/s`** on 500-token Python coding (**`1.47x`** over `19.74 tok/s` raw AR), **`68.8 tok/s`** warm prefill, and **`128/128` / `501/501`** exact greedy parity. `FlashPuli` pairs 30B-class `.f3gp`/`.tm2` target weights with native Metal DFlash-2, interactive chat (`tools/puli_chat.py`), and an HTTP server (`tools/puli_server.py`).
 - **`Flash3b-LUT MoE` (`2.01 b/w`, `.f3bm`):** Extends `Flash3b-LUT` to Sparse MoE with **shared-codebook expert routing** — one layer-wide `2x256` codebook and LUT for `gate_proj` and one for `up_proj` serve all 8 active experts in a single fused SwiGLU dispatch. Disk-streams **Qwen3-30B-A3B-Instruct-2507 (`61.04 GB` BF16 -> `8.27 GB` `.f3bm`, 0 backprop)** inside 16 GB RAM and ~27 GiB free SSD, prefilling at **`211.3 tok/s`** (`4.85s` for `1,024` tokens via `12.5 KB` SRAM AMX + GPU expert bucketing) and decoding at **`59.4 tok/s (65.6 tok/s `--lm_int4`, 72.7 tok/s `--topk 6`)` wall (`46.5` GPU)** with **`11.56 / 11.79` PPL** and **`86.7%` 4-task zero-shot avg** (`2,742` questions: full ARC-C `1,172`, ARC-E `500`, 57-subject MMLU `570`, BoolQ `500`) at **`0.999856` cosine parity**.
 
 > **Naming note:** Originally prototyped under the working name `flash3b`; source filenames, sub-engine labels (`Flash3b-Tile` / `Flash3b-LUT` / `Flash3b-LUT MoE`), and `.f3b`/`.f3bl`/`.f3bm` binary headers retain that prefix for compatibility.
 
-> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, `Qwen2.5-1.5B`, `Qwen2.5-3B`, `Qwen2.5-7B`, and `Qwen3-30B-A3B-Instruct-2507` parity, perplexity, accuracy, and decode numbers are measured end-to-end.
+> **Scope note:** Model throughput figures for `32B`, `70B`, and `1T` are projected from measured single-block Metal timings multiplied by layer count (not full trained checkpoints with multi-layer KV cache and `lm_head`). All `GPT-2`, `SmolLM2-135M`, `Qwen2.5-1.5B`, `Qwen2.5-3B`, `Qwen2.5-7B`, `Qwen3-30B-A3B-Instruct-2507`, and `Inkling-2-Mini` parity, perplexity, accuracy, and decode numbers are measured end-to-end.
 
 ---
 
@@ -81,6 +82,37 @@ Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.
 
 ---
 
+## `FlashInkling v2.4` + Native Metal `DFlash-2` Speculative Decoding (M4 Air, 16 GB)
+
+End-to-end native Metal implementation of **Inkling-2-Mini** (24 layers unrolled to **48 visits** across 3 loop passes, 128-expert `topK=8` MoE in `NF3`/`NF2`, 192 causal short-conv states, Group-32 INT8 KV cache, **`9.90 GB`** `.ink2`) paired with **`incoai/Inkling-2-Mini-DFlash2`** (5-layer drafter with 2-tap dynamic convolutions and Rank-256 `after_correction` candidate selector, **`445.8 MB`** `.df2`).
+
+| Benchmark (M4 Air, 16 GB, Greedy) | Raw AR (`W=1`) | `v2.4` `DFlash-2` (`W=4`) | `v2.4` `DFlash-2` (`W=8`) | Speedup | Parity |
+|---|---:|---:|---:|---:|---|
+| **Sky Blue (128 tok)** | `21.31 tok/s` (`46.7 ms`) | **`25.38 tok/s`** (`avg 2.29`, `D=9.3 ms`, `V=80.1 ms`) | — | **`1.19x`** | `128/128` (`W1==W4`) |
+| **Dijkstra Python (500 tok)** | `19.74 tok/s` (`50.4 ms`) | `28.83 tok/s` (`avg 2.73`, `D=9.6 ms`, `V=84.4 ms`) | **`29.03 tok/s`** (`avg 3.88`, `D=10.5 ms`, `V=121.9 ms`) | **`1.47x`** | `501/501` (`W4==W8`) |
+| **Warm Prefill** | — | **`68.8 tok/s`** | **`68.8 tok/s`** | — | Exact |
+
+### Key Metal Optimizations (`v2.0` -> `v2.4`: `233.4 ms` -> `121.9 ms` `W=8` Verify)
+
+- **`constant`-Cached Split-Register Dedup MoE:** Deduplicates active experts across all `W` verify tokens on-GPU (`moe_dedup_plan`, ~26-30/64 unique experts), routes active activations (`x4h`, `act4`) through Apple M4's separate `constant` cache (`constant half4*`) to avoid L1 eviction by streaming weights, and splits Gate/Up accumulators in scalar registers (`MaxErr = 0.00000`).
+- **Fused AMX (`simdgroup_half8x8`) Projections & Loop Control:** Fuses `wq+gate+wr`, `wk+wv`, draft KV/MLP projections, and 3-gate/4-gate inter-pass loop controllers into AMX `64x8` / `32x8` tiles (`48x Attn Q4`: `19.2 -> 14.25 ms`, `24x Loop Ctrl`: `7.4 -> 4.9 ms`).
+- **Bit-Exact 192-State Short-Conv Rollback & 4-Tap Capture:** Saves a `[T+3, C]` history trail across all 192 short-conv states during verify for exact rollback on partial acceptance, while capturing visits `[5, 23, 41, 48]` for lossless DFlash-2 context ingestion.
+
+```bash
+# Pack Inkling-2-Mini (.ink2) & DFlash-2 drafter (.df2)
+python3 tools/pack_inkling2.py --out flash_inkling2_mini.ink2
+python3 tools/pack_inkling2_df2.py --out dflash2_inkling2.df2
+
+# Compile & run FlashInkling v2.4 + DFlash-2 daemon
+swiftc -O -framework Metal -framework Foundation -framework Accelerate lut/engines/flash_inkling2_dflash2.swift -o bin/flash_inkling2_dflash2
+./bin/flash_inkling2_dflash2 flash_inkling2_mini.ink2 dflash2_inkling2.df2 --serve --ctx 16384
+
+# Compile FlashPuli + DFlash-2 engine (used by tools/puli_chat.py & tools/puli_server.py)
+swiftc -O -framework Metal -framework Foundation -framework Accelerate lut/engines/flash_puli_dflash2.swift -o bin/flash_puli_dflash2
+```
+
+---
+
 ## Repository Layout
 
 ```text
@@ -92,8 +124,9 @@ tile-lut/
 ├── tile/
 │   ├── engines/                # flash3b_engine_v2.swift, flash3b_engine_v3.swift (+ 1T bench)
 │   └── training/               # flash3b_distill_v3.py, export_f3b_v2.py, PTQ ablations
+├── tools/                      # Packers (.ink2/.df2/.f3gp/.tm2), chat/server CLIs & MLX benches
 └── lut/
-    ├── engines/                # flash3b_lut_engine.swift, v2.swift, v3.swift, flash3b_lut_moe_engine.swift
+    ├── engines/                # flash3b_lut_engine v1-v3, moe_engine, flash_inkling2(_dflash2), flash_puli(_dflash2)
     ├── bench/                  # v1-v5 SRAM / L1 / simd_shuffle / direct-CB microbenchmarks
     ├── eval/                   # eval_30b_moe_metal.py (resumable ARC/MMLU/BoolQ Metal harness)
     └── training/               # convert.py (unified dense/MoE CLI), Cholesky-U LDLQ, KL polish & streamers
