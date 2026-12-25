@@ -4,6 +4,7 @@ Standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines an
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
 - **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
+- **`FlashQTIP-Sparse v1.1` (`1.5-2.0 b/w`, `.fqts`):** Zero-LUT register-only QTIP trellis synthesis (`3-op` FP16 bit-hash, `L=12` row-continuous GPU Reverse-Cholesky U-LDLQ) + in-SRAM Fast Walsh-Hadamard Transform + zero-CPU-sync GPU Weighted-TEAL dynamic neuron compaction + neuron-contiguous sparse `W_down^T` (`T=1` SRAM & `T=8` `64x8` AMX) + single-read `32x8` AMX INT8 LM head. Hits **`1,213 GB/s`** effective FP16 weight bandwidth on Qwen3-8B shapes (`1.5 b/w`, `T=8 AMX`, `MaxErr=0.00001`) and runs **Qwen3-0.6B (`264.1 MB`, `29.9 ms` mmap)** end-to-end at **`163.1 tok/s`** (`T=1` GPU, `217.9` trunk-only) and **`567.2 tok/s`** raw `T=8` (**`283.6 tok/s`** at `4t/step`) with **`0.999992`** PyTorch cosine parity (`5/5` Top-5).
 - **`FlashInkling v2.4` & `FlashPuli` + Native Metal `DFlash-2` (`.ink2` / `.f3gp` / `.tm2` / `.df2`):** Standalone Swift + Metal engines with native **DFlash-2 speculative decoding** (`445.8 MB` `.df2` 5-layer drafter + 2-tap dynamic convolutions + Rank-256 candidate selector). `FlashInkling v2.4` runs looped Sparse MoE (**Inkling-2-Mini**: 24L -> 48 visits across 3 loop passes, 128 experts `topK=8` in `NF3`/`NF2`, 192 short-conv states, Group-32 INT8 KV, **`9.90 GB`**) inside 16 GB RAM on an M4 Air at **`29.03 tok/s`** on 500-token Python coding (**`1.47x`** over `19.74 tok/s` raw AR), **`68.8 tok/s`** warm prefill, and **`128/128` / `501/501`** exact greedy parity. `FlashPuli` pairs 30B-class `.f3gp`/`.tm2` target weights with native Metal DFlash-2, interactive chat (`tools/puli_chat.py`), and an HTTP server (`tools/puli_server.py`).
 - **`Flash3b-LUT MoE` (`2.01 b/w`, `.f3bm`):** Extends `Flash3b-LUT` to Sparse MoE with **shared-codebook expert routing** — one layer-wide `2x256` codebook and LUT for `gate_proj` and one for `up_proj` serve all 8 active experts in a single fused SwiGLU dispatch. Disk-streams **Qwen3-30B-A3B-Instruct-2507 (`61.04 GB` BF16 -> `8.27 GB` `.f3bm`, 0 backprop)** inside 16 GB RAM and ~27 GiB free SSD, prefilling at **`211.3 tok/s`** (`4.85s` for `1,024` tokens via `12.5 KB` SRAM AMX + GPU expert bucketing) and decoding at **`59.4 tok/s (65.6 tok/s `--lm_int4`, 72.7 tok/s `--topk 6`)` wall (`46.5` GPU)** with **`11.56 / 11.79` PPL** and **`86.7%` 4-task zero-shot avg** (`2,742` questions: full ARC-C `1,172`, ARC-E `500`, 57-subject MMLU `570`, BoolQ `500`) at **`0.999856` cosine parity**.
 
@@ -82,6 +83,38 @@ Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.
 
 ---
 
+## `FlashQTIP-Sparse v1.1` (Phase 1: Register-Only QTIP + Dynamic Neuron Sparsity)
+
+Breaks past `Flash3b-LUT`'s `~55 GB/s` random SRAM-gather ceiling by eliminating codebooks entirely: weights are synthesized on the fly inside GPU registers via a 3-op FP16 bit-hash (`1.5` ALU ops/weight, `extract_bits` pure-32-bit parallel slicing) after Fast Walsh-Hadamard rotation, paired with **GPU Reverse-Cholesky U-LDLQ** (`bin/qtip_quant`) and **Weighted-TEAL** neuron-contiguous skipping on `W_up` and `W_down^T`.
+
+### Kernel Speed-of-Light (M4 Air, 16 GB, Qwen3-8B Shapes `d=4096, inter=12288, 36L`)
+
+| Kernel / Operation | Measured Latency / BW | Effective FP16 Weight BW | CPU Parity |
+|---|---:|---:|---:|
+| **`FWHT-4096` (16 KB SRAM)** | `27.9 us` (`T=1`) / `29.8 us` (`T=8`) | — | `MaxErr = 0.0000000` |
+| **Pure32 QTIP `1.5 b/w` (`T=1`)** | `32.3 GB/s` | `344 GB/s` equiv | `MaxErr = 0.00457` |
+| **Pure32 QTIP `1.5 b/w` (`T=8`, `64x8` AMX)** | `14.2 GB/s` (8 tokens/read) | **`1,213 GB/s` (`1.21 TB/s`)** | `MaxErr = 0.00001` |
+| **Sparse `W_up + W_down^T` (`25%` active, `T=8` AMX)** | `5.2 + 5.8 ms` (`36L`, `4.26x` vs `100%`) | `68.1 tok/s` 36L 8B trunk (`4t/step`) | `DownAMX MaxErr = 0.00020` |
+
+### End-to-End `Qwen/Qwen3-0.6B` (`.fqts`, `264.1 MB`, `2.0 b/w` U-LDLQ, `29.9 ms` mmap)
+
+| Weighted-TEAL `tau` | Avg Active MLP (`T=1` / `T=8`) | `T=1` GPU (`Full` / `Trunk`) | `T=8` AMX Step (`LM = 1.8 ms`) | `Raw8` / `Spec(4t/step)` | Parity (`PyTorch` / `T1-T8`) |
+|---|---:|---:|---:|---:|---|
+| **`0.00` (Dense)** | `100.0%` / `100.0%` | `147.7` / `190.8 tok/s` | `14.64 ms` | `546.5` / `273.2 tok/s` | `5/5`, `0.999992` / `0.999993` |
+| **`0.30`** | `64.1%` / `84.9%` | `154.7` / `204.5 tok/s` | `14.46 ms` | `553.4` / `276.7 tok/s` | — |
+| **`0.50`** | `45.6%` / `64.8%` | **`163.1`** / **`217.9 tok/s`** | **`14.10 ms`** | **`567.2`** / **`283.6 tok/s`** | — |
+
+```bash
+swiftc -O -framework Metal -framework Foundation tools/qtip_quant.swift -o bin/qtip_quant
+swiftc -O -framework Metal -framework Foundation lut/engines/flash_qtip_sparse.swift -o bin/flash_qtip_sparse
+swiftc -O -framework Metal -framework Foundation lut/bench/qtip_sparse_bench.swift -o bin/qtip_sparse_bench
+
+python3 tools/pack_qtip_sparse.py Qwen/Qwen3-0.6B --out flash_qtip_qwen3_06b.fqts --attn_bits 2.0 --mlp_bits 2.0
+./bin/flash_qtip_sparse flash_qtip_qwen3_06b.fqts --tau 0.30 --bench_tokens 128 --bench_t8 16 --profile
+```
+
+---
+
 ## `FlashInkling v2.4` + Native Metal `DFlash-2` Speculative Decoding (M4 Air, 16 GB)
 
 End-to-end native Metal implementation of **Inkling-2-Mini** (24 layers unrolled to **48 visits** across 3 loop passes, 128-expert `topK=8` MoE in `NF3`/`NF2`, 192 causal short-conv states, Group-32 INT8 KV cache, **`9.90 GB`** `.ink2`) paired with **`incoai/Inkling-2-Mini-DFlash2`** (5-layer drafter with 2-tap dynamic convolutions and Rank-256 `after_correction` candidate selector, **`445.8 MB`** `.df2`).
@@ -124,10 +157,10 @@ tile-lut/
 ├── tile/
 │   ├── engines/                # flash3b_engine_v2.swift, flash3b_engine_v3.swift (+ 1T bench)
 │   └── training/               # flash3b_distill_v3.py, export_f3b_v2.py, PTQ ablations
-├── tools/                      # Packers (.ink2/.df2/.f3gp/.tm2), chat/server CLIs & MLX benches
+├── tools/                      # Packers (.fqts/.ink2/.df2/.f3gp/.tm2), qtip_quant, chat/server CLIs
 └── lut/
-    ├── engines/                # flash3b_lut_engine v1-v3, moe_engine, flash_inkling2(_dflash2), flash_puli(_dflash2)
-    ├── bench/                  # v1-v5 SRAM / L1 / simd_shuffle / direct-CB microbenchmarks
+    ├── engines/                # flash3b_lut_engine v1-v3, moe_engine, flash_qtip_sparse, flash_inkling2, flash_puli
+    ├── bench/                  # v1-v5 LUT microbenchmarks + qtip_sparse_bench (M1.1 SoL)
     ├── eval/                   # eval_30b_moe_metal.py (resumable ARC/MMLU/BoolQ Metal harness)
     └── training/               # convert.py (unified dense/MoE CLI), Cholesky-U LDLQ, KL polish & streamers
 ```

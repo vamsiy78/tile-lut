@@ -33,3 +33,5 @@ models/
 *.df2
 *.f3gp
 *.tm2
+*.fqts
+*.ref.npz
