@@ -4,6 +4,7 @@ Standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines an
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
 - **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
+- **`FlashWarp-rANS v1.0` (`1.7-2.9 b/w`, `.wrans` + M4 CPU L2 SME Drafter):** Pair-Symbol (`V=2`) Zero-Shuffle 32-lane SRAM Warp-rANS v2 lossless entropy codec + Block-1024 FWHT + native C/Accelerate exact `B=1` Blocked GPTQ (`ECSQ-5/7/9`) + overlapped **6.5 MB M4 CPU 16 MB P-core L2 SME micro-drafter**. Hits **`785 GB/s`** FP16-equiv on Qwen3-8B shapes (`1.71 b/w`, `T=8`), **`326.9 GB/s`** CPU L2 bandwidth (**`-11.2%` zero-contention** concurrent GPU overlap, `138 us/step` draft), and runs **Qwen3-0.6B (`316.0 MB`, `2.88 b/w`, `24.30` PPL)** at **`1.000000` `T=1/T=8` cosine** (`0.999990` PyTorch parity, `64/64` exact speculative greedy parity).
 - **`FlashQTIP-Sparse v1.1` (`1.5-2.0 b/w`, `.fqts`):** Zero-LUT register-only QTIP trellis synthesis (`3-op` FP16 bit-hash, `L=12` row-continuous GPU Reverse-Cholesky U-LDLQ) + in-SRAM Fast Walsh-Hadamard Transform + zero-CPU-sync GPU Weighted-TEAL dynamic neuron compaction + neuron-contiguous sparse `W_down^T` (`T=1` SRAM & `T=8` `64x8` AMX) + single-read `32x8` AMX INT8 LM head. Hits **`1,213 GB/s`** effective FP16 weight bandwidth on Qwen3-8B shapes (`1.5 b/w`, `T=8 AMX`, `MaxErr=0.00001`) and runs **Qwen3-0.6B (`264.1 MB`, `29.9 ms` mmap)** end-to-end at **`163.1 tok/s`** (`T=1` GPU, `217.9` trunk-only) and **`567.2 tok/s`** raw `T=8` (**`283.6 tok/s`** at `4t/step`) with **`0.999992`** PyTorch cosine parity (`5/5` Top-5).
 - **`FlashInkling v2.4` & `FlashPuli` + Native Metal `DFlash-2` (`.ink2` / `.f3gp` / `.tm2` / `.df2`):** Standalone Swift + Metal engines with native **DFlash-2 speculative decoding** (`445.8 MB` `.df2` 5-layer drafter + 2-tap dynamic convolutions + Rank-256 candidate selector). `FlashInkling v2.4` runs looped Sparse MoE (**Inkling-2-Mini**: 24L -> 48 visits across 3 loop passes, 128 experts `topK=8` in `NF3`/`NF2`, 192 short-conv states, Group-32 INT8 KV, **`9.90 GB`**) inside 16 GB RAM on an M4 Air at **`29.03 tok/s`** on 500-token Python coding (**`1.47x`** over `19.74 tok/s` raw AR), **`68.8 tok/s`** warm prefill, and **`128/128` / `501/501`** exact greedy parity. `FlashPuli` pairs 30B-class `.f3gp`/`.tm2` target weights with native Metal DFlash-2, interactive chat (`tools/puli_chat.py`), and an HTTP server (`tools/puli_server.py`).
 - **`Flash3b-LUT MoE` (`2.01 b/w`, `.f3bm`):** Extends `Flash3b-LUT` to Sparse MoE with **shared-codebook expert routing** — one layer-wide `2x256` codebook and LUT for `gate_proj` and one for `up_proj` serve all 8 active experts in a single fused SwiGLU dispatch. Disk-streams **Qwen3-30B-A3B-Instruct-2507 (`61.04 GB` BF16 -> `8.27 GB` `.f3bm`, 0 backprop)** inside 16 GB RAM and ~27 GiB free SSD, prefilling at **`211.3 tok/s`** (`4.85s` for `1,024` tokens via `12.5 KB` SRAM AMX + GPU expert bucketing) and decoding at **`59.4 tok/s (65.6 tok/s `--lm_int4`, 72.7 tok/s `--topk 6`)` wall (`46.5` GPU)** with **`11.56 / 11.79` PPL** and **`86.7%` 4-task zero-shot avg** (`2,742` questions: full ARC-C `1,172`, ARC-E `500`, 57-subject MMLU `570`, BoolQ `500`) at **`0.999856` cosine parity**.
@@ -80,6 +81,39 @@ Profiling `flash3b_lut_engine_v2` against five microbenchmark topologies (`v1`-`
   - **Qwen3-30B-A3B Batched AMX Prefill (`v5`, `1,024` tok):** `38.4 -> 211.3 tok/s` (`26.64s -> 4.85s` TTFT, **`5.50x`** vs. `T=1`, `Cosine 0.999984`, `Top-5 5/5`) via `12.5 KB` SRAM `BM=32, BN=32` `simdgroup_half8x8` AMX + zero-atomic GPU expert bucketing
 
 Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.md).
+
+---
+
+## `FlashWarp-rANS v1.0` (Phase 2: 32-Lane SRAM Warp-rANS + M4 CPU L2 SME Drafter)
+
+Breaks fixed-width quantization waste with a **Pair-Symbol (`V=2`) Zero-Shuffle 32-Lane SRAM rANS** decoder (`1` coalesced DRAM burst per tile, `1` prefix-sum per 4,096 weights, `0` inner-loop warp shuffles) paired with **M4's 16 MB P-core L2 + Accelerate/SME** for zero-DRAM overlapped speculative drafting.
+
+### Hardware Speed-of-Light (M4 Air, 16 GB)
+
+| Component / Mode | Measured Throughput / Latency | Effective FP16 BW / Isolation | Parity |
+|---|---:|---:|---:|
+| **Warp-rANS v2 `Ternary` (`1.71 b/w`, 8B MLP)** | `5.60 ms` (`T=1`) / `8.20 ms` (`T=8`) | `144 GB/s` (`T=1`) / **`785 GB/s`** (`T=8`) | `MaxErr = 0.00161` |
+| **Warp-rANS v2 `ECSQ-9` (`2.83 b/w`, 8B MLP)** | `6.20 ms` (`T=1`) / `8.49 ms` (`T=8`) | `130 GB/s` (`T=1`) / **`759 GB/s`** (`T=8`) | `MaxErr = 0.00241` |
+| **M4 CPU P-Core L2 Sweep (`2-14 MB` vs `32 MB`)** | **`326.9 GB/s`** (`2 MB`) -> `72.3 GB/s` (`32 MB`) | `46 us/step` (`10.5 MB` micro-drafter) | — |
+| **GPU 128 MB Cold-DRAM + 10.5 MB CPU L2 Overlap** | `1.67 ms` (`80.3 GB/s`) vs `1.88 ms` alone | **`-11.2%` overhead** (`455` free draft steps) | L2-isolated |
+
+### End-to-End `Qwen/Qwen3-0.6B` (`.wrans`, `316.0 MB`, `ECSQ-9` `2.88 b/w`, `34.8 ms` mmap)
+
+| Metric | Measured Result |
+|---|---|
+| **Quantization Quality (`B=1` Blocked GPTQ)** | **`0.58%`** avg `H-RelMSE`, **`24.30` PPL** (`4.2x` better than Phase 1's `102.2`) |
+| **Parity (`PyTorch` / `T=1 vs T=8` / `Spec W=4`)** | `5/5`, **`0.999990`** / **`1.000000`** / **`64/64` exact greedy** |
+| **Throughput (`T=1` / `T=8` / `CPU L2 Draft`)** | `63.4 tok/s` GPU / `239.6 tok/s` Raw8 (`119.8` @ `4t/step`) / **`138 us/step`** |
+
+```bash
+clang -O3 -march=native -DACCELERATE_NEW_LAPACK -shared -fPIC -framework Accelerate tools/wrans_codec.c -o bin/libwrans_codec.dylib
+swiftc -O -Xcc -DACCELERATE_NEW_LAPACK -framework Metal -framework Foundation -framework Accelerate lut/engines/flash_warp_rans.swift -o bin/flash_warp_rans
+swiftc -O -framework Metal -framework Foundation lut/bench/warp_rans_bench.swift -o bin/warp_rans_bench
+swiftc -O -Xcc -DACCELERATE_NEW_LAPACK -framework Metal -framework Foundation -framework Accelerate lut/bench/sme_l2_drafter_bench.swift -o bin/sme_l2_drafter_bench
+
+python3 tools/pack_warp_rans.py Qwen/Qwen3-0.6B --out flash_wrans_qwen3_06b.wrans --levels 9
+./bin/flash_warp_rans flash_wrans_qwen3_06b.wrans --bench_tokens 128 --bench_t8 16 --spec_bench 64 --spec_w 4
+```
 
 ---
 

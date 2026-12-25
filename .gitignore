@@ -35,3 +35,5 @@ models/
 *.tm2
 *.fqts
 *.ref.npz
+*.wrans
+*.dylib
