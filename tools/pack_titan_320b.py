@@ -200,7 +200,7 @@ def main():
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
 
-    dev = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
+    dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
     meta_dir = Path(args.meta_dir)
     shard_dir = Path(args.shard_dir); shard_dir.mkdir(parents=True, exist_ok=True)
     out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
