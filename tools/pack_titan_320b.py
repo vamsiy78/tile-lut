@@ -127,15 +127,20 @@ class CoreBlobWriter:
         return path.stat().st_size
 
 
-def pack_int4_g32_np(W: torch.Tensor):
-    """Group-32 symmetric INT4 ([-7..7], 2 weights/byte -> 0.5625 B/w = 0.36 GB per 154880x4096 table)."""
+def pack_int4_g32_np(W: torch.Tensor, chunk_rows: int = 16384):
+    """Chunked Group-32 symmetric INT4 ([-7..7], < 400 MB peak RAM for 154880x4096 tables)."""
     V, D = W.shape
-    g = W.float().reshape(V, D // 32, 32)
-    sc = torch.clamp((g.abs().amax(dim=2) / 7.0).to(torch.float16), min=1e-6)
-    q = torch.clamp(torch.round(g / sc.float().unsqueeze(2)), -7, 7).to(torch.int32) + 8  # [1..15]
-    q2 = q.reshape(V, D // 2, 2)
-    packed = (q2[:, :, 0] | (q2[:, :, 1] << 4)).to(torch.uint8).cpu().numpy()
-    return packed, sc.cpu().numpy().astype(np.float16)
+    packed = np.empty((V, D // 2), dtype=np.uint8)
+    scales = np.empty((V, D // 32), dtype=np.float16)
+    for r0 in range(0, V, chunk_rows):
+        r1 = min(r0 + chunk_rows, V)
+        g = W[r0:r1].to(torch.float32).reshape(r1 - r0, D // 32, 32)
+        sc = torch.clamp((g.abs().amax(dim=2) / 7.0).to(torch.float16), min=1e-6)
+        q = torch.clamp(torch.round(g / sc.to(torch.float32).unsqueeze(2)), -7, 7).to(torch.int32) + 8
+        q2 = q.reshape(r1 - r0, D // 2, 2)
+        packed[r0:r1] = (q2[:, :, 0] | (q2[:, :, 1] << 4)).to(torch.uint8).numpy()
+        scales[r0:r1] = sc.numpy().astype(np.float16)
+    return packed, scales
 
 def pack_globals_fn(wm: dict, shard_dir: Path, out_dir: Path, cleanup: bool, remaining_shards: set):
     keys = {
@@ -274,8 +279,10 @@ def main():
             s8192_t, s8192_h = mk_sgn(8192)
             cw.add("s_attn_4096", s4096_h); cw.add("s_attn_8192", s8192_h)
             for nm, s_t in [("q_proj", s4096_t), ("k_proj", s4096_t), ("v_proj", s4096_t), ("o_proj", s8192_t)]:
-                c, sc, _ = pack_q3u_torch(get_fp8(f"self_attn.{nm}.weight"), s_t)
+                c, sc, Wr_hat = pack_q3u_torch(get_fp8(f"self_attn.{nm}.weight"), s_t)
                 cw.add(f"attn_{nm}_q3", c); cw.add(f"attn_{nm}_sc", sc)
+                if args.make_ref:
+                    ref_q_mats["kda_" + nm] = (fwht_b512_torch(Wr_hat) * s_t.unsqueeze(0)).cpu()
             for nm in ("f_a_proj.weight", "f_b_proj.weight", "g_a_proj.weight", "g_b_proj.weight", "b_proj.weight"):
                 cw.add("attn_" + nm.replace(".", "_"), get_t(f"self_attn.{nm}").float().numpy().astype(np.float16))
             for nm in ("q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight", "A_log", "dt_bias", "o_norm.weight"):
@@ -317,8 +324,10 @@ def main():
             s12288_t, s12288_h = mk_sgn(12288)
             cw.add("s_mlp_12288", s12288_h)
             for nm, s_t in [("gate_proj", s_mlp4096_t), ("up_proj", s_mlp4096_t), ("down_proj", s12288_t)]:
-                c, sc, _ = pack_q3u_torch(get_fp8(f"mlp.{nm}.weight"), s_t)
+                c, sc, Wr_hat = pack_q3u_torch(get_fp8(f"mlp.{nm}.weight"), s_t)
                 cw.add(f"dense_{nm}_q3", c); cw.add(f"dense_{nm}_sc", sc)
+                if args.make_ref:
+                    ref_q_mats["dense_" + nm] = (fwht_b512_torch(Wr_hat) * s_t.unsqueeze(0)).cpu()
         else:
             s_mlp2048_t, s_mlp2048_h = mk_sgn(2048)
             cw.add("s_mlp_2048", s_mlp2048_h)
@@ -464,6 +473,85 @@ def main():
                 router_idx_q=idx_q.numpy().astype(np.int32),
             )
             print(f"  [L{l:02d}] Saved {ref_p} | Full-Layer Quantized (Q3_U+Q2_U) vs Raw FP8 Cosine = {cos_q_fp8:.4f}!")
+
+
+        # Optional: Save full-layer PyTorch parity reference for KDA + Dense layers (e.g. Layer 0)
+        if args.make_ref and is_kda and (not is_moe):
+            from transformers.models.glm5_next.modeling_glm5_next import recurrent_kimi_delta_attention
+            print(f"  [L{l:02d}] Generating full-layer KDA+Dense PyTorch parity reference (T=4, raw + quantized) ...")
+            torch.manual_seed(777)
+            H_in = torch.randn(1, 4, 4, 4096) * 0.4
+
+            def run_mhc_pre_k(H, tag):
+                fn = get_t(f"hc_{tag}_fn").float().to(torch.float16).float()
+                bs = get_t(f"hc_{tag}_base").float()
+                sc = get_t(f"hc_{tag}_scale").float()
+                fl = H.view(1, 4, -1).float()
+                fl = fl * torch.rsqrt(fl.pow(2).mean(-1, keepdim=True) + 1e-5)
+                pr = F.linear(fl, fn)
+                pw, pow_, cw_ = pr.split([4, 4, 16], dim=-1)
+                pb, pob, cb_  = bs.split([4, 4, 16])
+                pre  = torch.sigmoid(pw * sc[0] + pb) + 1e-6
+                post = 2.0 * torch.sigmoid(pow_ * sc[1] + pob)
+                comb = torch.softmax(cw_.view(1, 4, 4, 4) * sc[2] + cb_.view(4, 4), dim=-1) + 1e-6
+                comb = comb / (comb.sum(dim=-2, keepdim=True) + 1e-6)
+                for _ in range(19):
+                    comb = comb / (comb.sum(dim=-1, keepdim=True) + 1e-6)
+                    comb = comb / (comb.sum(dim=-2, keepdim=True) + 1e-6)
+                x = (pre.unsqueeze(-1) * H).sum(dim=2)
+                return post, comb, x
+
+            def rms_k(x, w): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * w
+            def f16_t(sub): return get_t(sub).float().to(torch.float16).float()
+
+            def run_kda_layer(quantized: bool):
+                H = H_in.clone()
+                post, comb, x = run_mhc_pre_k(H, "attn")
+                xn = rms_k(x, get_t("input_layernorm.weight").float())
+                qw = ref_q_mats["kda_q_proj"] if quantized else get_fp8("self_attn.q_proj.weight").cpu()
+                kw = ref_q_mats["kda_k_proj"] if quantized else get_fp8("self_attn.k_proj.weight").cpu()
+                vw = ref_q_mats["kda_v_proj"] if quantized else get_fp8("self_attn.v_proj.weight").cpu()
+                ow = ref_q_mats["kda_o_proj"] if quantized else get_fp8("self_attn.o_proj.weight").cpu()
+
+                def conv_silu(inp, w_sub):
+                    w = get_t(w_sub).float().reshape(8192, 1, 4)
+                    y = F.conv1d(inp.transpose(1, 2), w, padding=3, groups=8192)[:, :, :4]
+                    return F.silu(y).transpose(1, 2).view(1, 4, 64, 128)
+
+                q_c = conv_silu(F.linear(xn, qw), "self_attn.q_conv1d.weight")
+                k_c = conv_silu(F.linear(xn, kw), "self_attn.k_conv1d.weight")
+                v_c = conv_silu(F.linear(xn, vw), "self_attn.v_conv1d.weight")
+
+                f_p = F.linear(F.linear(xn, f16_t("self_attn.f_a_proj.weight")), f16_t("self_attn.f_b_proj.weight"))
+                g_fg = -5.0 * torch.sigmoid(
+                    torch.exp(get_t("self_attn.A_log").float()).view(1, 1, 64, 1) *
+                    (f_p + get_t("self_attn.dt_bias").float()).view(1, 4, 64, 128)
+                )
+                beta = torch.sigmoid(F.linear(xn, f16_t("self_attn.b_proj.weight")))
+                core, _ = recurrent_kimi_delta_attention(
+                    q_c, k_c, v_c, g=g_fg, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True
+                )
+                gate = F.linear(F.linear(xn, f16_t("self_attn.g_a_proj.weight")), f16_t("self_attn.g_b_proj.weight")).view(1, 4, 64, 128)
+                ao = (rms_k(core, get_t("self_attn.o_norm.weight").float()) * torch.sigmoid(gate)).reshape(1, 4, 8192)
+                y_attn = F.linear(ao, ow)
+                H = post.unsqueeze(-1) * y_attn.unsqueeze(-2) + torch.matmul(comb.transpose(-1, -2), H)
+
+                post2, comb2, x2 = run_mhc_pre_k(H, "ffn")
+                xn2 = rms_k(x2, get_t("post_attention_layernorm.weight").float())
+                dg = ref_q_mats["dense_gate_proj"] if quantized else get_fp8("mlp.gate_proj.weight").cpu()
+                du = ref_q_mats["dense_up_proj"]   if quantized else get_fp8("mlp.up_proj.weight").cpu()
+                dd = ref_q_mats["dense_down_proj"] if quantized else get_fp8("mlp.down_proj.weight").cpu()
+                y_mlp = F.linear(F.silu(F.linear(xn2, dg).clamp(max=10.0)) * F.linear(xn2, du).clamp(min=-10.0, max=10.0), dd)
+                H = post2.unsqueeze(-1) * y_mlp.unsqueeze(-2) + torch.matmul(comb2.transpose(-1, -2), H)
+                return H[0]
+
+            with torch.no_grad():
+                H_fp8 = run_kda_layer(quantized=False)
+                H_q   = run_kda_layer(quantized=True)
+            cos_q_fp8 = F.cosine_similarity(H_fp8.reshape(1, -1), H_q.reshape(1, -1)).item()
+            ref_p = out_dir / f"layer_{l:02d}.ref.npz"
+            np.savez(ref_p, H_in=H_in[0].numpy().astype(np.float32), H_out_q=H_q.numpy().astype(np.float32), H_out_fp8=H_fp8.numpy().astype(np.float32))
+            print(f"  [L{l:02d}] Saved {ref_p} | Full-Layer KDA+Dense Quantized vs Raw Cosine = {cos_q_fp8:.4f}!")
 
         if l not in manifest["completed_layers"]:
             manifest["completed_layers"].append(l)
