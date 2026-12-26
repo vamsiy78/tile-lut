@@ -142,12 +142,15 @@ def pack_int4_g32_np(W: torch.Tensor, chunk_rows: int = 16384):
         scales[r0:r1] = sc.numpy().astype(np.float16)
     return packed, scales
 
-def pack_globals_fn(wm: dict, shard_dir: Path, out_dir: Path, cleanup: bool, remaining_shards: set):
-    keys = {
-        "embed": "model.language_model.embed_tokens.weight",
-        "norm":  "model.language_model.norm.weight",
-        "lm":    "lm_head.weight",
-    }
+def pack_globals_fn(wm: dict, shard_dir: Path, out_dir: Path, cleanup: bool, remaining_shards: set, resume: bool = False):
+    gp = out_dir / "globals.titan"
+    if resume and gp.exists():
+        print(f"  [Globals] Already packed ({gp.stat().st_size / (1024*1024):.1f} MB), skipping (--resume).")
+        return
+    lm_key = next(k for k in wm if k.endswith("lm_head.weight"))
+    emb_key = next(k for k in wm if k.endswith("embed_tokens.weight"))
+    norm_key = "model.language_model.norm.weight" if "model.language_model.norm.weight" in wm else next(k for k in wm if k.endswith(".norm.weight"))
+    keys = {"embed": emb_key, "norm": norm_key, "lm": lm_key}
     shs = sorted(set(wm[k] for k in keys.values() if k in wm))
     handles = {}
     for sh in shs:
@@ -163,7 +166,6 @@ def pack_globals_fn(wm: dict, shard_dir: Path, out_dir: Path, cleanup: bool, rem
     cw.add("embed_q4", emb_q); cw.add("embed_sc", emb_s)
     cw.add("lm_q4",    lm_q);  cw.add("lm_sc",    lm_s)
     cw.add("final_norm", fnorm)
-    gp = out_dir / "globals.titan"
     sz = cw.write(gp, {"vocab_size": int(emb_q.shape[0]), "d": int(emb_q.shape[1] * 2)})
     print(f"  [Globals] Packed {gp} ({sz / (1024*1024):.1f} MB)")
     if cleanup:
@@ -216,6 +218,8 @@ def main():
     for l in layers:
         pref = f"model.language_model.layers.{l}."
         layer_shards[l] = sorted(set(v for k, v in wm.items() if k.startswith(pref)))
+    # Order layers by first shard filename so boundary shards are freed immediately (~10.7 GB max temp!)
+    layers = sorted(layers, key=lambda l: (layer_shards[l][0] if layer_shards[l] else "", l))
 
     manifest_path = out_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
@@ -225,7 +229,7 @@ def main():
     print(f"=== FlashTitan-320B (.titan v1) Packer | Device: {dev} | Layers: {layers} ===")
     if args.pack_globals:
         rem = set().union(*layer_shards.values()) if layer_shards else set()
-        pack_globals_fn(wm, shard_dir, out_dir, args.cleanup_shards, rem)
+        pack_globals_fn(wm, shard_dir, out_dir, args.cleanup_shards, rem, resume=args.resume)
 
     for idx_l, l in enumerate(layers):
         core_path = out_dir / "core" / f"layer_{l:02d}.core"
