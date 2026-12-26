@@ -37,3 +37,5 @@ models/
 *.ref.npz
 *.wrans
 *.dylib
+*.holo
+*.fdiff

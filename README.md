@@ -4,6 +4,7 @@ Standalone, zero-Python **Swift + Metal** ultra-low-bit LLM inference engines an
 
 - **`Flash3b-Tile` (`0.141 b/w`, `.f3b`):** Learned tile-basis INT4 seeds with sparse MoE-style tile routing (`TileRouterV4`). Compresses transformer linear weights to **~17.6 GB per 1T effective parameters** and runs fused QKV / Gate+Up SwiGLU Metal SIMD kernels at up to **375.9 tok/s** (GPT-2 `Sp-25%`) and **187.9 tok/s** (30L SmolLM2-135M `Sp-25%`).
 - **`Flash3b-LUT` (`0.50-2.02 b/w`, `.f3bl`):** Zero-multiply two-pass lookup-table engine using Adaptive Cholesky-U LDLQ + Multiplicative-Scale STE KL polish over FP16 residual vector codebooks (`2x256`) + `uint8` indices + Group-32 INT8 embeddings/LM head, loaded via page-aligned zero-copy `mmap` (`<1s` cold load). Runs **Qwen2.5-1.5B (`584.5 MB`, `79.0 tok/s`)**, **Qwen2.5-3B (`1.04 GB`, `48.0 tok/s`)**, and disk-streamed **Qwen2.5-7B (`2.80 GB`, `23.9 tok/s`, `59.8%` 4-task zero-shot avg with 0 backprop)** natively inside 16 GB RAM at `0.999999-1.000000` PyTorch cosine parity.
+- **`FlashHolo-Diff v1.0` (Phase 3: `TileLUT-Holo` 64 KB Shared L2 Basis + `FlashDiff-Metal` `B=16` AMX Block-Diffusion, `.holo`):** Trains ONE `64 KB` cross-layer shared basis (`4096x8`, `Mean |cos|=0.9491`) shared across all 28 layers via MPS Block-8 Vector-LDLQ (`2.00 b/w`, `264.0 MB`, `78.74` PPL — 23% lower PPL than Phase 1 QTIP) paired with `64x16` AMX kernels and a single-read `32x16` AMX INT8 LM head supporting both causal and bidirectional-within-block KV-cached diffusion. Hits **`1,594 GB/s` (`1.59 TB/s`)** effective FP16 weight bandwidth on Qwen3-8B shapes (`B=16` AMX; `1,590 GB/s` Holo `1.0 b/w`, `MaxErr=0.00000`) and runs **Qwen3-0.6B (`37.9 ms` mmap)** at **`238.7 tok/s` `T=1` trunk** (`4.19 ms`), **`724.1 tok/s` Raw16**, and **`181.0-241.4 tok/s`** 4/3-step Block-Diffusion (zero drafter) with **`0.999949`** PyTorch parity (`5/5`, `64/64` Jacobi greedy).
 - **`FlashWarp-rANS v1.0` (`1.7-2.9 b/w`, `.wrans` + M4 CPU L2 SME Drafter):** Pair-Symbol (`V=2`) Zero-Shuffle 32-lane SRAM Warp-rANS v2 lossless entropy codec + Block-1024 FWHT + native C/Accelerate exact `B=1` Blocked GPTQ (`ECSQ-5/7/9`) + overlapped **6.5 MB M4 CPU 16 MB P-core L2 SME micro-drafter**. Hits **`785 GB/s`** FP16-equiv on Qwen3-8B shapes (`1.71 b/w`, `T=8`), **`326.9 GB/s`** CPU L2 bandwidth (**`-11.2%` zero-contention** concurrent GPU overlap, `138 us/step` draft), and runs **Qwen3-0.6B (`316.0 MB`, `2.88 b/w`, `24.30` PPL)** at **`1.000000` `T=1/T=8` cosine** (`0.999990` PyTorch parity, `64/64` exact speculative greedy parity).
 - **`FlashQTIP-Sparse v1.1` (`1.5-2.0 b/w`, `.fqts`):** Zero-LUT register-only QTIP trellis synthesis (`3-op` FP16 bit-hash, `L=12` row-continuous GPU Reverse-Cholesky U-LDLQ) + in-SRAM Fast Walsh-Hadamard Transform + zero-CPU-sync GPU Weighted-TEAL dynamic neuron compaction + neuron-contiguous sparse `W_down^T` (`T=1` SRAM & `T=8` `64x8` AMX) + single-read `32x8` AMX INT8 LM head. Hits **`1,213 GB/s`** effective FP16 weight bandwidth on Qwen3-8B shapes (`1.5 b/w`, `T=8 AMX`, `MaxErr=0.00001`) and runs **Qwen3-0.6B (`264.1 MB`, `29.9 ms` mmap)** end-to-end at **`163.1 tok/s`** (`T=1` GPU, `217.9` trunk-only) and **`567.2 tok/s`** raw `T=8` (**`283.6 tok/s`** at `4t/step`) with **`0.999992`** PyTorch cosine parity (`5/5` Top-5).
 - **`FlashInkling v2.4` & `FlashPuli` + Native Metal `DFlash-2` (`.ink2` / `.f3gp` / `.tm2` / `.df2`):** Standalone Swift + Metal engines with native **DFlash-2 speculative decoding** (`445.8 MB` `.df2` 5-layer drafter + 2-tap dynamic convolutions + Rank-256 candidate selector). `FlashInkling v2.4` runs looped Sparse MoE (**Inkling-2-Mini**: 24L -> 48 visits across 3 loop passes, 128 experts `topK=8` in `NF3`/`NF2`, 192 short-conv states, Group-32 INT8 KV, **`9.90 GB`**) inside 16 GB RAM on an M4 Air at **`29.03 tok/s`** on 500-token Python coding (**`1.47x`** over `19.74 tok/s` raw AR), **`68.8 tok/s`** warm prefill, and **`128/128` / `501/501`** exact greedy parity. `FlashPuli` pairs 30B-class `.f3gp`/`.tm2` target weights with native Metal DFlash-2, interactive chat (`tools/puli_chat.py`), and an HTTP server (`tools/puli_server.py`).
@@ -81,6 +82,36 @@ Profiling `flash3b_lut_engine_v2` against five microbenchmark topologies (`v1`-`
   - **Qwen3-30B-A3B Batched AMX Prefill (`v5`, `1,024` tok):** `38.4 -> 211.3 tok/s` (`26.64s -> 4.85s` TTFT, **`5.50x`** vs. `T=1`, `Cosine 0.999984`, `Top-5 5/5`) via `12.5 KB` SRAM `BM=32, BN=32` `simdgroup_half8x8` AMX + zero-atomic GPU expert bucketing
 
 Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.md).
+
+---
+
+## `FlashHolo-Diff v1.0` (Phase 3: 64 KB Shared L2 Basis + `B=16` AMX Block-Diffusion)
+
+Unifies **TileLUT-Holo** (one `64 KB` cross-layer shared dictionary pinned in GPU L1/L2 across every layer, encoded with MPS Block-8 Vector-LDLQ) and **FlashDiff-Metal** (`64x16` AMX parallel block-diffusion + single-read `32x16` AMX LM head, zero external drafter).
+
+### Hardware Speed-of-Light (M4 Air, 16 GB, Qwen3-8B Shapes `12288x4096`, Cold Ring)
+
+| Kernel / Mode | `T=1` FP16 Equiv | `T=8` AMX FP16 Equiv | **`B=16` AMX FP16 Equiv** | CPU Parity |
+|---|---:|---:|---:|---:|
+| **`TileLUT-Holo D=8` (`512 KB` L2, `2.0 b/w`)** | `159 GB/s` | `922 GB/s` | **`1,423 GB/s`** | `MaxErr = 0.00000` |
+| **`TileLUT-Holo D=16` (`1.0 MB` L2, `1.0 b/w`)** | **`296 GB/s`** | `1,171 GB/s` | **`1,590 GB/s`** | `MaxErr = 0.00000` |
+| **`FlashDiff-Metal QTIP 1.5 b/w` (`Zero-LUT Reg`)** | `344 GB/s` | `1,201 GB/s` | **`1,594 GB/s` (`1.59 TB/s`)** | `MaxErr = 0.00001` |
+
+### End-to-End `Qwen/Qwen3-0.6B` (`.holo`, `264.0 MB`, ONE `64 KB` Basis, `2.00 b/w`, `37.9 ms` mmap)
+
+| Mode | Latency (GPU / Wall) | Throughput | Parity |
+|---|---|---|---|
+| **`T=1` Autoregressive** | `4.19 ms` trunk + `4.21 ms` LM (`9.02 ms` wall) | **`238.7 tok/s` trunk** / `110.9 tok/s` wall | `5/5`, **`0.999949`** vs PyTorch |
+| **`T=8` AMX Verify** | `12.48 ms` trunk + `4.13 ms` LM (`17.05 ms` wall) | `469.2 tok/s` Raw8 / `234.6 tok/s` Spec4 | `5/5`, **`0.999959`** vs `T=1` |
+| **`B=16` AMX Block-Diffusion (Bidir KV)** | `18.84 ms` trunk + `2.81 ms` LM (`22.10 ms` wall) | **`724.1 tok/s` Raw16** / **`181.0` (4-step) / `241.4` (3-step)** | `5/5`, **`0.999959`** (`64/64` Jacobi) |
+
+```bash
+swiftc -O -framework Metal -framework Foundation lut/bench/phase3_holo_diff_bench.swift -o bin/phase3_holo_diff_bench
+swiftc -O -framework Metal -framework Foundation lut/engines/flash_holo_diff.swift -o bin/flash_holo_diff
+
+python3 tools/pack_holo_diff.py Qwen/Qwen3-0.6B --out flash_holo_qwen3_06b.holo
+./bin/flash_holo_diff flash_holo_qwen3_06b.holo --bench_tokens 128 --bench_t8 16 --bench_b16 16 --jacobi_b16 64
+```
 
 ---
 
