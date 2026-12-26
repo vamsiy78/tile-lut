@@ -227,9 +227,16 @@ def main():
     }
 
     print(f"=== FlashTitan-320B (.titan v1) Packer | Device: {dev} | Layers: {layers} ===")
-    if args.pack_globals:
-        rem = set().union(*layer_shards.values()) if layer_shards else set()
-        pack_globals_fn(wm, shard_dir, out_dir, args.cleanup_shards, rem, resume=args.resume)
+    # Startup sweep: remove any orphaned shards already on disk that no remaining unpacked layer needs
+    if args.cleanup_shards:
+        pending_layers = [l for l in layers if not (args.resume and l in manifest["completed_layers"])]
+        needed_now = set().union(*(layer_shards[l] for l in pending_layers)) if pending_layers else set()
+        if args.pack_globals and not (args.resume and (out_dir / "globals.titan").exists()):
+            needed_now.update(wm[k] for k in wm if k.endswith(("embed_tokens.weight", "lm_head.weight", "language_model.norm.weight")))
+        for fp in shard_dir.glob("model-*.safetensors"):
+            if fp.name not in needed_now:
+                fp.unlink()
+                print(f"  [Startup Cleanup] Deleted unneeded shard {fp.name}")
 
     for idx_l, l in enumerate(layers):
         core_path = out_dir / "core" / f"layer_{l:02d}.core"
@@ -571,12 +578,17 @@ def main():
             future_shards = set()
             for fl in layers[idx_l + 1:]:
                 future_shards.update(layer_shards[fl])
+            if args.pack_globals and not (args.resume and (out_dir / "globals.titan").exists()):
+                future_shards.update(wm[k] for k in wm if k.endswith(("embed_tokens.weight", "lm_head.weight", "language_model.norm.weight")))
             for sh in shs:
                 if sh not in future_shards:
                     p = shard_dir / sh
                     if p.exists():
                         p.unlink()
                         print(f"    [Cleanup] Deleted finished shard {sh}")
+
+    if args.pack_globals:
+        pack_globals_fn(wm, shard_dir, out_dir, args.cleanup_shards, set(), resume=args.resume)
 
 if __name__ == "__main__":
     main()
