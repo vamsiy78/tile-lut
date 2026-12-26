@@ -39,3 +39,6 @@ models/
 *.dylib
 *.holo
 *.fdiff
+*.titan
+*.core
+*.experts

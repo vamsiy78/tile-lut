@@ -85,6 +85,21 @@ Full microbenchmark sweeps and ablation logs live in [BENCHMARKS.md](BENCHMARKS.
 
 ---
 
+## `FlashTitan-320B` (Phase 4: 321.3B `zai-org/GLM-5.3-Flash` on 16 GB M4 Air)
+
+Runs the 321.3B sparse MoE (`glm5_next`: 34 KDA + 11 KPool-DSA Absorbed NoPE MLA + 4-stream 20-iter Sinkhorn `mHC` + 42×288 routed experts) on a base 16 GB M4 Air using **`Q3_U` (`3.0 b/w`) Always-Active Core (`3.68 GB` RAM)** + **`Q2_U` (`2.0 b/w`) Routed Experts (`~78 GB` SSD)** streamed directly into unified Metal RAM via a **zero-copy `F_NOCACHE` NVMe LRU ring**.
+
+### Verified Hardware & Real Layer-3 (`7.25B` Params) Results (Apple M4 Air, 16 GB)
+
+| Milestone | Measured Result | Parity / Notes |
+|---|---|---|
+| **M4.1 Uncached NVMe (`F_NOCACHE`) + GPU Overlap** | **`3.66 GB/s`** random `3 MiB` `pread`; **`99.0%` SSD hidden** @ 80% hit (`37.0 ms` wall vs `35.6 ms` GPU) | `107 MB/tok` cold SSD reads for `1.4 ms` penalty |
+| **M4.2 Real Layer-3 288-Expert Analysis** | Pairwise cosine = `0.0005` (orthogonal); FWHT kurtosis = `3.00–3.03` | Freed `3.17 GB` RAM → **`7.43 GB`** hot expert ring (`~1,181` experts) |
+| **M4.3 Native Metal `glm5_next` Kernels** | `mHC ×90`: **`2.54 ms`** (`35×`); `Router ×42`: **`3.60 ms`**; `KDA ×34L`: **`8.06 ms`**; `MLA @ 2K ×11L`: **`12.17 ms`** | **`1.000000`** cosine vs `transformers` across all 5 subsystems |
+| **M4.4 Real Layer-3 End-to-End (`layer_03.core` + `.experts`)** | `47.0 s` MPS pack (`95.2 MB` core + `1.73 GiB` experts); **`3.03 GB/s`** cold NVMe; `4.64 ms/L` warm GPU | **`Cosine = 1.000000`** (`MaxAbsErr = 0.00053`) vs PyTorch; **`0.970397`** vs raw FP8 (`4/4` router exact) |
+
+---
+
 ## `FlashHolo-Diff v1.0` (Phase 3: 64 KB Shared L2 Basis + `B=16` AMX Block-Diffusion)
 
 Unifies **TileLUT-Holo** (one `64 KB` cross-layer shared dictionary pinned in GPU L1/L2 across every layer, encoded with MPS Block-8 Vector-LDLQ) and **FlashDiff-Metal** (`64x16` AMX parallel block-diffusion + single-read `32x16` AMX LM head, zero external drafter).
